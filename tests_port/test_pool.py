@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from wsproxy.config import proxy_config
+from wsproxy import cf_websocket
 from wsproxy.pool import _CfWorkerPool, _WsPool
 from wsproxy.raw_websocket import RawWebSocket, WsHandshakeError
 from wsproxy.utils import DC_DEFAULT_IPS, ws_domains
@@ -263,7 +264,7 @@ class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
     async def test_failed_warmup_recovers_without_new_client_requests(self):
         ready = _open_ws()
         self.pool.REFILL_BACKOFF_INITIAL = .03
-        with mock.patch.object(self.pool, '_connect_one',
+        with mock.patch.object(self.pool, 'connect_one',
                                side_effect=[None, (ready, 'worker.example')]) as dial:
             await self.pool.warmup()
             await self.wait_for(lambda: 2 in self.pool._refill_after)
@@ -273,6 +274,21 @@ class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
             self.assertIs(self.pool._idle[2][0][0], ready)
             self.assertNotIn(2, self.pool._refill_failures)
             self.assertNotIn(2, self.pool._refill_after)
+
+    async def test_worker_uses_plain_websocket_after_tls_timeout(self):
+        ready = _open_ws()
+        with mock.patch.object(proxy_config, 'disable_secure', False), \
+                mock.patch.object(RawWebSocket, 'connect', side_effect=[TimeoutError(), ready]) as dial:
+            result = await self.pool.connect_one(['worker.example'], '192.0.2.2', 2)
+        self.assertEqual(result, (ready, 'worker.example'))
+        self.assertEqual([call.kwargs['secure'] for call in dial.await_args_list], [True, False])
+        self.assertFalse(self.pool.try_secure_first)
+
+    async def test_worker_cooldown_defers_pool_refill(self):
+        self.pool.report_failure('worker.example', WsHandshakeError(503, 'unavailable'))
+        self.pool._schedule_refill(2, '192.0.2.2', ['worker.example'])
+        self.assertFalse(self.pool._refilling)
+        self.assertEqual(self.pool._refill_after[2], self.pool._exhausted_until['worker.example'])
 
     async def test_stale_connections_are_replaced(self):
         for state in ('expired', 'eof', 'exception', 'closed', 'closing'):
@@ -290,11 +306,12 @@ class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     stale.writer.transport.is_closing = lambda: True
                 self.pool._idle[2] = deque([(stale, created, 'worker.example')])
-                with mock.patch.object(self.pool, '_connect_one',
+                with mock.patch.object(self.pool, 'connect_one',
                                        return_value=(ready, 'worker.example')):
                     self.assertIsNone(await self.pool.get(2, '192.0.2.2', ['worker.example']))
                     await self.wait_for(lambda: bool(self.pool._idle[2]))
                     self.assertIs(self.pool._idle[2][0][0], ready)
+                    await self.wait_for(lambda: stale.writer.close.called)
                     stale.writer.close.assert_called_once()
                     await self.pool.close()
 
@@ -302,7 +319,7 @@ class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
         stale, ready = _open_ws(), _open_ws()
         self.pool.WS_POOL_MAX_AGE = .05
         self.pool._idle[2] = deque([(stale, time.monotonic(), 'worker.example')])
-        with mock.patch.object(self.pool, '_connect_one',
+        with mock.patch.object(self.pool, 'connect_one',
                                return_value=(ready, 'worker.example')) as dial:
             await self.pool.warmup()
             await self.wait_for(lambda: stale.writer.close.called)
@@ -317,7 +334,7 @@ class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
             started.set()
             await asyncio.Future()
 
-        with mock.patch.object(self.pool, '_connect_one', side_effect=connect) as dial:
+        with mock.patch.object(self.pool, 'connect_one', side_effect=connect) as dial:
             for _ in range(10):
                 self.assertIsNone(await self.pool.get(2, '192.0.2.2', ['worker.example']))
             await asyncio.wait_for(started.wait(), 1)
@@ -327,7 +344,7 @@ class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
         ready = _open_ws()
         self.pool.REFILL_BACKOFF_INITIAL = 1
         self.pool.REFILL_BACKOFF_MAX = 2
-        with mock.patch.object(self.pool, '_connect_one',
+        with mock.patch.object(self.pool, 'connect_one',
                                side_effect=[None, None, None, (ready, 'worker.example')]), \
                 mock.patch.object(self.pool, '_schedule_rotation'):
             for failures, delay in enumerate((1, 2, 2), 1):
@@ -348,7 +365,7 @@ class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_misses_during_backoff_do_not_retry_and_shutdown_cancels_retry(self):
         self.pool.REFILL_BACKOFF_INITIAL = 60
-        with mock.patch.object(self.pool, '_connect_one', return_value=None) as dial:
+        with mock.patch.object(self.pool, 'connect_one', return_value=None) as dial:
             await self.pool.warmup()
             await self.wait_for(lambda: 2 in self.pool._refill_after)
             for _ in range(10):
@@ -379,7 +396,7 @@ class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.pool._refilling)
 
     async def test_zero_size_and_missing_worker_domains_do_not_start_refills(self):
-        with mock.patch.object(self.pool, '_connect_one') as dial:
+        with mock.patch.object(self.pool, 'connect_one') as dial:
             with mock.patch.object(proxy_config, 'pool_size', 0):
                 await self.pool.warmup()
                 self.assertIsNone(await self.pool.get(2, '192.0.2.2', ['worker.example']))
@@ -405,7 +422,7 @@ class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
                 return ready, 'b.example'
 
         with mock.patch.object(proxy_config, 'pool_size', 1), \
-                mock.patch.object(pool, '_connect_one', side_effect=connect):
+                mock.patch.object(pool, 'connect_one', side_effect=connect):
             pool._schedule_refill(4, '192.0.2.4', ['b.example'])
             await asyncio.wait_for(started.wait(), 1)
             await pool.close()
@@ -416,6 +433,19 @@ class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(pool._refill_failures)
         ready.writer.close.assert_called_once()
         idle.writer.close.assert_called_once()
+
+
+class CfWebSocketTest(unittest.IsolatedAsyncioTestCase):
+    async def test_proxy_tls_timeout_uses_plain_websocket_and_marks_tls_cooldown(self):
+        cf_websocket.reset_cf_timeouts()
+        self.addCleanup(cf_websocket.reset_cf_timeouts)
+        ready = _open_ws()
+        with mock.patch.object(RawWebSocket, 'connect', side_effect=[TimeoutError(), ready]) as dial:
+            result = await cf_websocket.connect_cf_domains(
+                [('proxy.example', 'kws2.proxy.example')], label='test', secure=True)
+        self.assertEqual(result, (ready, 'proxy.example'))
+        self.assertEqual([call.kwargs['secure'] for call in dial.await_args_list], [True, False])
+        self.assertTrue(cf_websocket.cf_tls_in_cooldown('proxy.example'))
 
 
 if __name__ == '__main__':

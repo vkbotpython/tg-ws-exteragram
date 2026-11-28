@@ -1,6 +1,6 @@
 """In-plugin log bus: ring buffer + logging.Handler + rotating file.
 
-All proxy logs use the standard `logging` API, so routing the root logger here
+All proxy logs use the standard `logging` API, so routing the bridge loggers here
 makes every handshake, pool hit and traceback visible in the plugin's debug UI
 without adb.
 """
@@ -10,10 +10,9 @@ import logging
 import os
 import sys
 import threading
-import traceback
 from collections import deque
 from logging.handlers import RotatingFileHandler
-from typing import Deque, List, Optional
+from typing import Deque, List, Optional, Tuple
 
 from wsproxy.utils import DomainCensorFilter
 
@@ -27,7 +26,7 @@ class LogBus:
     def __init__(self, capacity: int = 500, log_dir: Optional[str] = None,
                  max_mb: float = 1.0, backups: int = 2):
         self.capacity = max(50, int(capacity))
-        self._records: Deque[str] = deque(maxlen=self.capacity)
+        self._records: Deque[Tuple[int, str]] = deque(maxlen=self.capacity)
         self._lock = threading.RLock()
         self._handler = _RingHandler(self)
         self._file_handler: Optional[RotatingFileHandler] = None
@@ -35,29 +34,27 @@ class LogBus:
         self._max_mb = max_mb
         self._backups = max(1, backups)
         self._installed = False
-        self._prev_thread_excepthook = None
+        self._targets = {}
         self.level = logging.DEBUG
 
     # -- logging.Handler plumbing ------------------------------------------
 
     def install(self, logger: Optional[logging.Logger] = None) -> None:
-        """Attach the ring handler to a logger (root by default), once."""
+        """Collect bridge logs without changing other plugins' loggers."""
         if self._installed:
             return
-        target = logger or logging.getLogger()
+        targets = (logger,) if logger is not None else (
+            logging.getLogger('tg-mtproto-proxy'), logging.getLogger('tg-ws-bridge'))
         fmt = logging.Formatter(_FORMAT, datefmt=_DATEFMT)
         self._handler.setFormatter(fmt)
         self._handler.setLevel(self.level)
         self._handler.addFilter(DomainCensorFilter())
-        target.addHandler(self._handler)
-        self._target = target
-
-        # Third-party chatter should not drown proxy logs.
-        for noisy in ('asyncio', 'httpx', 'httpcore', 'hpack', 'h2', 'h11'):
-            logging.getLogger(noisy).setLevel(logging.WARNING)
+        self._targets = {target: target.level for target in targets}
+        for target in self._targets:
+            target.addHandler(self._handler)
+            target.setLevel(self.level)
 
         self._install_file(fmt)
-        self._install_thread_excepthook()
         self._installed = True
 
     def _install_file(self, fmt: logging.Formatter) -> None:
@@ -71,7 +68,8 @@ class LogBus:
             handler.setFormatter(fmt)
             handler.setLevel(logging.INFO)
             handler.addFilter(DomainCensorFilter())
-            self._target.addHandler(handler)
+            for target in self._targets:
+                target.addHandler(handler)
             self._file_handler = handler
             self.log_path = path
         except Exception as exc:
@@ -79,61 +77,35 @@ class LogBus:
             self.log_path = None
             sys.stderr.write('logbus: file logging unavailable: %r\n' % (exc,))
 
-    def _install_thread_excepthook(self) -> None:
-        prev = getattr(threading, 'excepthook', None)
-        self._prev_thread_excepthook = prev
-
-        def hook(args):
-            text = ''.join(traceback.format_exception(
-                args.exc_type, args.exc_value, args.exc_traceback))
-            self._push(logging.ERROR, 'Uncaught thread %s:\n%s' % (
-                getattr(args.thread, 'name', '?'), text.rstrip()))
-            if prev is not None:
-                try:
-                    prev(args)
-                except Exception:
-                    pass
-
-        threading.excepthook = hook  # type: ignore[assignment]
-
     def set_level(self, level) -> None:
         if isinstance(level, str):
             level = getattr(logging, level.upper(), logging.DEBUG)
         self.level = level
         self._handler.setLevel(level)
+        for target in self._targets:
+            target.setLevel(level)
 
     def set_capacity(self, size: int) -> None:
-        self.capacity = max(50, int(size))
         with self._lock:
-            kept = list(self._records)[-self.capacity:]
-            self._records.clear()
-            self._records.extend(kept)
-            self._handler.records = self._records
+            self.capacity = max(50, int(size))
+            self._records = deque(self._records, maxlen=self.capacity)
 
     # -- buffer API --------------------------------------------------------
 
     def _push(self, level: int, message: str) -> None:
         with self._lock:
-            self._records.append(message)
+            self._records.append((level, message))
 
     def emit(self, level: int, message: str) -> None:
-        logging.log(level, message)
+        logging.getLogger('tg-ws-bridge').log(level, message)
 
     def records(self, limit: Optional[int] = None,
                 min_level: Optional[int] = None) -> List[str]:
         with self._lock:
-            items = list(self._records)
-        if min_level is not None:
-            names = {logging.DEBUG: 'DEBUG', logging.INFO: 'INFO',
-                     logging.WARNING: 'WARNING', logging.ERROR: 'ERROR',
-                     logging.CRITICAL: 'CRITICAL'}
-            wanted = names.get(min_level)
-            if wanted:
-                items = [item for item in items
-                         if item.startswith(wanted + ' ')
-                         or (' ' + wanted + ' ') in item]
+            items = [message for level, message in self._records
+                     if min_level is None or level >= min_level]
         if limit is not None:
-            items = items[-int(limit):]
+            items = items[-limit:] if limit > 0 else []
         return items
 
     def text(self, limit: Optional[int] = None,
@@ -147,23 +119,15 @@ class LogBus:
     def close(self) -> None:
         if not self._installed:
             return
-        target = getattr(self, '_target', None)
-        if target is not None:
+        for target, level in self._targets.items():
             for handler in (self._handler, self._file_handler):
                 if handler is not None:
-                    try:
-                        target.removeHandler(handler)
-                    except Exception:
-                        pass
+                    target.removeHandler(handler)
+            target.setLevel(level)
+        self._targets.clear()
         if self._file_handler is not None:
             try:
                 self._file_handler.close()
-            except Exception:
-                pass
-        if (self._prev_thread_excepthook is not None
-                and getattr(threading, 'excepthook', None) is not None):
-            try:
-                threading.excepthook = self._prev_thread_excepthook  # type: ignore[assignment]
             except Exception:
                 pass
         self._installed = False
@@ -173,15 +137,13 @@ class _RingHandler(logging.Handler):
     def __init__(self, bus: LogBus):
         super().__init__()
         self.bus = bus
-        self.records = bus._records
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             message = self.format(record)
         except Exception:
             return
-        with self.bus._lock:
-            self.records.append(message)
+        self.bus._push(record.levelno, message)
 
 
 # A process-wide bus makes it safe across Elyx reloads: the plugin can pick up

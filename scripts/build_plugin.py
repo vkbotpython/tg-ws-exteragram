@@ -14,8 +14,10 @@ Usage:
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import os
+import re
 import sys
 import zipfile
 
@@ -37,15 +39,12 @@ META = {
         'tg-ws-proxy (MIT) with in-plugin logs and status UI.'
     ),
     'author': '@avencores',
-    'version': '1.0.0',
+    'version': '1.1.0',
     'icon': 'exteraPlugins/1',
     'app_version': '>=12.5.1',
     'sdk_version': '>=1.4.5.3',
     'category': 'integrations',
-    'requirements': [
-        'certifi', 'httpx[http2]==0.28.1', 'h2>=4,<5', 'hpack>=4,<5',
-        'hyperframe>=6,<7', 'anyio', 'sniffio', 'idna',
-    ],
+    'requirements': [],
 }
 
 
@@ -64,7 +63,7 @@ def _iter_bundle_files():
         if not os.path.isdir(base):
             continue
         for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d != '__pycache__']
+            dirnames[:] = sorted(d for d in dirnames if d != '__pycache__')
             for filename in sorted(filenames):
                 if filename.endswith(('.pyc', '.pyo')):
                     continue
@@ -80,14 +79,9 @@ def _iter_bundle_files():
                 continue
             with zipfile.ZipFile(os.path.join(wheels, wheel)) as zf:
                 for member in zf.namelist():
-                    parts = member.split('/')
-                    if any(p.endswith(('.dist-info', '.data')) for p in parts):
-                        continue
                     if member.endswith('/'):
                         continue
-                    rel = '/'.join(parts)
-                    data = zf.read(member)
-                    yield ('bytes:' + rel), rel, data
+                    yield wheel, 'wheels/' + member, zf.read(member)
 
 
 def make_bundle_bytes() -> bytes:
@@ -101,15 +95,22 @@ def make_bundle_bytes() -> bytes:
                 full, rel = item
                 with open(full, 'rb') as fh:
                     data = fh.read()
+                if rel.endswith('.py'):
+                    relative = b'..' if '/' in rel else b'.'
+                    data = re.sub(rb'(?m)^([ \t]*from )(?=(?:plugin|wsproxy|vendor)(?:[. ]))',
+                                  lambda match: match[1] + relative, data)
+                rel = 'source/' + rel
             if rel in seen:
                 continue
             seen.add(rel)
-            zf.writestr(rel, data)
+            zf.writestr(zipfile.ZipInfo(rel), data, compress_type=zipfile.ZIP_DEFLATED)
     return buffer.getvalue()
 
 
 def render_plugin() -> str:
-    bundle = base64.b64encode(make_bundle_bytes()).decode('ascii')
+    payload = make_bundle_bytes()
+    digest = hashlib.sha256(payload).hexdigest()[:24]
+    bundle = base64.b64encode(payload).decode('ascii')
     chunks = [bundle[i:i + 96] for i in range(0, len(bundle), 96)]
 
     lines = [
@@ -123,12 +124,15 @@ def render_plugin() -> str:
     lines += [
         '',
         'import base64 as _b64',
+        'from importlib import import_module as _import_module',
         'import io as _io',
         'import os as _os',
         'import sys as _sys',
         'import tempfile as _tempfile',
+        'from types import ModuleType as _ModuleType',
         'import zipfile as _zipfile',
         '',
+        '_PACKAGE_NAME = ' + repr('_tg_ws_bridge_' + digest),
         '_BUNDLE_B64 = (',
     ]
     lines += ['    %s' % _py_literal(chunk) for chunk in chunks]
@@ -155,46 +159,56 @@ def render_plugin() -> str:
         '                        continue',
         '        except Exception:',
         '            continue',
+        '    try:',
+        '        from org.telegram.messenger import ApplicationLoader',
+        '        return str(ApplicationLoader.applicationContext.getCacheDir().getAbsolutePath())',
+        '    except Exception:',
+        '        pass',
         '    return _tempfile.gettempdir()',
         '',
         '',
         'def _unpack_bundle():',
-        '    version = str(__version__).strip() or \'unknown\'',
-        '    destination = _os.path.join(',
-        '        _writable_root(), \'tg_ws_bridge_bundle_\' + version)',
+        '    root = _writable_root()',
+        '    destination = _os.path.join(root, _PACKAGE_NAME)',
         '    marker = _os.path.join(destination, \'.ready\')',
         '    if not _os.path.isfile(marker):',
         '        payload = _b64.b64decode(_BUNDLE_B64)',
-        '        _os.makedirs(destination, exist_ok=True)',
-        '        with _zipfile.ZipFile(_io.BytesIO(payload)) as archive:',
-        '            archive.extractall(destination)',
-        '        with open(marker, \'w\') as handle:',
-        '            handle.write(version)',
-        '    if destination not in _sys.path:',
-        '        _sys.path.insert(0, destination)',
+        '        with _tempfile.TemporaryDirectory(dir=root) as staging:',
+        '            unpacked = _os.path.join(staging, \'bundle\')',
+        '            with _zipfile.ZipFile(_io.BytesIO(payload)) as archive:',
+        '                archive.extractall(unpacked)',
+        '            with open(_os.path.join(unpacked, \'.ready\'), \'w\'):',
+        '                pass',
+        '            try:',
+        '                _os.rename(unpacked, destination)',
+        '            except OSError:',
+        '                if not _os.path.isfile(marker):',
+        '                    raise',
+        '    wheels = _os.path.join(destination, \'wheels\')',
+        '    if wheels not in _sys.path:',
+        '        _sys.path.append(wheels)',
         '    return destination',
         '',
         '',
         '_BUNDLE_DIR = _unpack_bundle()',
-        'from main import TgWsBridgePlugin as _Implementation',
-        '',
-        '# Expose the class under the name the loader expects. The alias keeps',
-        '# the AST shape of a plain ``class X(BasePlugin)`` for validators.',
-        'BasePlugin = _Implementation',
+        '_package = _ModuleType(_PACKAGE_NAME)',
+        '_package.__path__ = [_os.path.join(_BUNDLE_DIR, \'source\')]',
+        '_sys.modules.setdefault(_PACKAGE_NAME, _package)',
+        '_implementation = _import_module(_PACKAGE_NAME + \'.main\')',
+        'BasePlugin = _implementation.TgWsBridgePlugin',
         '',
         '',
         'class TgWsBridgePlugin(BasePlugin):',
         '    """Standalone entry point; implementation lives in the bundle."""',
         '',
-        '    def on_plugin_unload(self):',
-        '        super().on_plugin_unload()',
+        'del BasePlugin  # The SDK discovers the first BasePlugin subclass in this module.',
         '',
     ]
     return '\n'.join(lines)
 
 
 def build(output=None) -> str:
-    output = output or os.path.join(ROOT, 'builds', 'tg_ws_bridge-1.0.0.plugin')
+    output = output or os.path.join(ROOT, 'builds', f"tg_ws_bridge-{META['version']}.plugin")
     os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
     with open(output, 'w', encoding='utf-8', newline='\n') as fh:
         fh.write(render_plugin())

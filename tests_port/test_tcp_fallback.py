@@ -15,7 +15,8 @@ class TcpFallbackTest(unittest.IsolatedAsyncioTestCase):
 
     async def fallback(self, dst='192.0.2.1', port=443):
         return await bridge._tcp_fallback(
-            Mock(), Mock(), dst, port, b'init', 'test', Mock())
+            Mock(at_eof=lambda: False), Mock(is_closing=lambda: False),
+            dst, port, b'init', 'test', Mock())
 
     async def test_failure_backoff_doubles_caps_and_skips_new_connections(self):
         with patch.object(bridge.asyncio, 'open_connection',

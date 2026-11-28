@@ -179,16 +179,13 @@ def _cafile_path() -> Optional[str]:
 
 
 def create_ssl_context(*, check_hostname: bool = True) -> ssl.SSLContext:
+    context = ssl.create_default_context()
     cafile = _cafile_path()
-    try:
-        context = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
-    except Exception:
-        # Some stripped-down ssl builds reject cafile; fall back to system defaults.
-        context = ssl.create_default_context()
-    try:
-        context.load_default_certs()
-    except Exception:
-        pass
+    if cafile:
+        try:
+            context.load_verify_locations(cafile=cafile)
+        except (OSError, ValueError):
+            pass
     set_x25519(context)
     context.check_hostname = check_hostname
     return context

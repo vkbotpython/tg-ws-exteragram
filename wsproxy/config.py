@@ -6,7 +6,7 @@ import socket as _socket
 import threading
 
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Dict, List, Optional
 from urllib.request import Request
 
 from .balancer import balancer
@@ -75,6 +75,7 @@ class ProxyConfig:
     fake_tls_domain: str = ''
     proxy_protocol: bool = False
     force_test_dc: bool = False
+    offline: bool = False
 
     @property
     def h2_enabled(self) -> bool:
@@ -163,16 +164,23 @@ def _normalize_domain_pool(domains: List[str]) -> List[str]:
     return normalized
 
 
-def refresh_cfproxy_domains() -> None:
+_refresh_lock = threading.Lock()
+_refresh_stop = threading.Event()
+
+
+def refresh_cfproxy_domains(stop: Optional[threading.Event] = None) -> None:
     if proxy_config.cfproxy_user_domains:
         return
 
     fetched = _fetch_cfproxy_domain_list()
     pool = _normalize_domain_pool(fetched)
-    if len(pool) >= _CFPROXY_MIN_VALID_DOMAINS:
-        balancer.update_domains_list(pool)
-        log.info("CF proxy domain pool updated from GitHub (%d domains)", len(pool))
-        return
+    with _refresh_lock:
+        if (stop is not None and stop.is_set()) or proxy_config.cfproxy_user_domains:
+            return
+        if len(pool) >= _CFPROXY_MIN_VALID_DOMAINS:
+            balancer.update_domains_list(pool)
+            log.info("CF proxy domain pool updated from GitHub (%d domains)", len(pool))
+            return
 
     if fetched:
         log.warning(
@@ -187,25 +195,26 @@ def refresh_cfproxy_domains() -> None:
         )
 
 
-_refresh_stop: threading.Event = threading.Event()
+def stop_cfproxy_domain_refresh() -> None:
+    with _refresh_lock:
+        _refresh_stop.set()
 
 
 def start_cfproxy_domain_refresh() -> None:
     global _refresh_stop
-    _refresh_stop.set()
-    _refresh_stop = threading.Event()
-    stop = _refresh_stop
+    with _refresh_lock:
+        _refresh_stop.set()
+        stop = _refresh_stop = threading.Event()
+        balancer.update_domains_list(CFPROXY_DEFAULT_DOMAINS)
 
-    balancer.update_domains_list(CFPROXY_DEFAULT_DOMAINS)
-
-    if os.environ.get('TGWS_OFFLINE') == '1':
+    if proxy_config.offline or os.environ.get('TGWS_OFFLINE') == '1':
         log.info("Offline mode: using bundled CF proxy domains only")
         return
 
     def _loop():
-        refresh_cfproxy_domains()
+        refresh_cfproxy_domains(stop)
         while not stop.wait(timeout=3600):
-            refresh_cfproxy_domains()
+            refresh_cfproxy_domains(stop)
 
     threading.Thread(target=_loop, daemon=True, name='cfproxy-domains-refresh').start()
 

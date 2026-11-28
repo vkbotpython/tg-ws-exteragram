@@ -302,6 +302,12 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
                 channel.sent_since[task] = time.monotonic() - 6
             await asyncio.sleep(.03)
             self.assertTrue(self.resets.empty(), 'normal HTTP wait was reset before its delayed result')
+            # Stop scheduling new probes; the active HTTP request must still
+            # deliver its answer alongside a fresh request on the same lane.
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
+            self.assertEqual(channel.replay_rotations, 0)
+            self.assertEqual(channel.replay_requests, 1)
             await channel.send(bodies[2], False)
             fresh = await asyncio.wait_for(self.requests.get(), 1)
             self.assertEqual(fresh[2], bodies[2])
@@ -309,16 +315,6 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(channel.receive(), 1), b'n' * 40)
             self.respond(poll, b'd' * (128 * 1024))
             self.assertEqual(await asyncio.wait_for(channel.receive(), 1), b'd' * (128 * 1024))
-            # Freeze the recovery loop before asserting: on faster/slower event
-            # loops it may otherwise issue another replay between the last
-            # receive and the assertion, which is unrelated to this scenario.
-            recovery.cancel()
-            try:
-                await recovery
-            except asyncio.CancelledError:
-                pass
-            self.assertEqual(channel.replay_rotations, 0)
-            self.assertEqual(channel.replay_requests, 1)
 
     async def test_replay_rotation_does_not_interrupt_upload(self):
         channel = _HttpChannel(self.lane, 1, 'replay-upload-test')
@@ -538,6 +534,10 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
         await channel.close()
 
     async def test_obfuscated_clients_preserve_packets_through_full_h2_fallback(self):
+        # This case deliberately queues replies until both clients have encoded
+        # their large request on the same event loop. Pure-Python AES takes
+        # longer than the timeout used by the focused timeout tests.
+        self.lane.client.timeout = httpx.Timeout(2, read=8)
         secret = os.urandom(16)
         channels = []
         clients = []

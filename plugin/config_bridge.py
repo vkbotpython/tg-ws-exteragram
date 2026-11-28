@@ -1,11 +1,14 @@
 """Translation layer: plugin settings -> wsproxy.proxy_config."""
 from __future__ import annotations
 
-import os
+import re
 import secrets
 from typing import Dict, List, Tuple
+from urllib.parse import urlencode
 
-from wsproxy.config import proxy_config, coerce_domain_list, parse_dc_ip_list
+from wsproxy.config import ProxyConfig, proxy_config, coerce_domain_list, parse_dc_ip_list
+
+LOG_LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR')
 
 DEFAULTS: Dict[str, object] = {
     'enabled': True,
@@ -51,18 +54,19 @@ def _as_bool(value) -> bool:
 def _as_int(value, fallback: int) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
 
 
+def log_level_index(value) -> int:
+    if isinstance(value, int) and 0 <= value < len(LOG_LEVELS):
+        return value
+    name = str(value).upper()
+    return LOG_LEVELS.index(name) if name in LOG_LEVELS else LOG_LEVELS.index('INFO')
+
+
 def valid_secret(value: str) -> bool:
-    if not isinstance(value, str) or len(value.strip()) != 32:
-        return False
-    try:
-        bytes.fromhex(value.strip())
-        return True
-    except ValueError:
-        return False
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F]{32}', value.strip()) is not None
 
 
 def new_secret() -> str:
@@ -78,7 +82,7 @@ def ensure_secret(plugin) -> str:
             plugin.set_setting('secret', value)
         except Exception:
             pass
-    return value
+    return value.lower()
 
 
 def parse_dc_ips(text: str) -> Tuple[Dict[int, str], List[str]]:
@@ -90,19 +94,9 @@ def parse_dc_ips(text: str) -> Tuple[Dict[int, str], List[str]]:
         return {}, [str(exc)]
 
 
-def apply_config(plugin, *, quiet: bool = False) -> Tuple[object, List[str]]:
-    """Populate the global proxy_config from plugin settings.
-
-    Returns ``(proxy_config, errors)``. Never raises: a malformed setting must
-    not prevent the proxy from starting with the remaining sane values.
-    """
+def read_config(plugin) -> Tuple[ProxyConfig, List[str]]:
+    """Validate settings without altering a running listener."""
     errors: List[str] = []
-
-    secret = ensure_secret(plugin)
-    if not valid_secret(secret):  # defensive: ensure_secret should fix this
-        secret = new_secret()
-        errors.append('invalid secret regenerated')
-
     dc_redirects, dc_errors = parse_dc_ips(setting(plugin, 'dc_ips'))
     errors.extend(dc_errors)
 
@@ -113,28 +107,40 @@ def apply_config(plugin, *, quiet: bool = False) -> Tuple[object, List[str]]:
     pool_size = max(0, _as_int(setting(plugin, 'pool_size'), 4))
     buf_kb = max(4, _as_int(setting(plugin, 'buf_kb'), 256))
 
-    proxy_config.host = str(setting(plugin, 'listen_host') or '127.0.0.1').strip()
-    proxy_config.port = port
-    proxy_config.secret = secret.strip()
+    cfg = ProxyConfig(
+        host=str(setting(plugin, 'listen_host')).strip() or '127.0.0.1',
+        port=port,
+        secret=ensure_secret(plugin),
+        pool_size=pool_size,
+        buffer_size=buf_kb * 1024,
+        force_test_dc=_as_bool(setting(plugin, 'force_test_dc')),
+        proxy_protocol=_as_bool(setting(plugin, 'proxy_protocol')),
+        fallback_cfproxy=_as_bool(setting(plugin, 'fallback_cfproxy')),
+        cfproxy_user_domains=coerce_domain_list(setting(plugin, 'cfproxy_domains')),
+        cfproxy_worker_domains=coerce_domain_list(setting(plugin, 'cfproxy_worker_domains')),
+        cfproxy_h2_media=_as_bool(setting(plugin, 'h2_enabled')),
+        disable_secure=_as_bool(setting(plugin, 'disable_secure')),
+        offline=_as_bool(setting(plugin, 'offline')),
+    )
     if dc_redirects:
-        proxy_config.dc_redirects = dc_redirects
-    proxy_config.pool_size = pool_size
-    proxy_config.buffer_size = buf_kb * 1024
-    proxy_config.fake_tls_domain = str(
-        setting(plugin, 'fake_tls_domain') or '').strip()
-    proxy_config.force_test_dc = _as_bool(setting(plugin, 'force_test_dc'))
-    proxy_config.proxy_protocol = _as_bool(setting(plugin, 'proxy_protocol'))
-    proxy_config.fallback_cfproxy = _as_bool(setting(plugin, 'fallback_cfproxy'))
-    proxy_config.cfproxy_user_domains = coerce_domain_list(
-        setting(plugin, 'cfproxy_domains'))
-    proxy_config.cfproxy_worker_domains = coerce_domain_list(
-        setting(plugin, 'cfproxy_worker_domains'))
-    proxy_config.cfproxy_h2_media = _as_bool(setting(plugin, 'h2_enabled'))
-    proxy_config.disable_secure = _as_bool(setting(plugin, 'disable_secure'))
+        cfg.dc_redirects = dc_redirects
+    domain = str(setting(plugin, 'fake_tls_domain')).strip().rstrip('.')
+    if domain:
+        try:
+            hostname = domain.encode('idna').decode('ascii').lower()
+            labels = hostname.split('.')
+            if not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                       for label in labels) or len(hostname) > 253:
+                raise ValueError('invalid hostname')
+            cfg.fake_tls_domain = hostname
+        except (UnicodeError, ValueError):
+            errors.append('invalid Fake TLS domain; using the standard MTProto secret')
+    return cfg, errors
 
-    offline = _as_bool(setting(plugin, 'offline'))
-    os.environ['TGWS_OFFLINE'] = '1' if offline else '0'
 
+def apply_config(plugin) -> Tuple[ProxyConfig, List[str]]:
+    cfg, errors = read_config(plugin)
+    vars(proxy_config).update(vars(cfg))
     return proxy_config, errors
 
 
@@ -142,13 +148,11 @@ def build_deeplink(config=None) -> str:
     """tg://proxy link for the current configuration (dd / ee secret form)."""
     cfg = config or proxy_config
     host = cfg.host
-    if host == '0.0.0.0':
-        host = '127.0.0.1'
-    base = 'tg://proxy?server=%s&port=%d' % (host, cfg.port)
+    host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(host, host)
+    secret = 'dd' + cfg.secret
     if cfg.fake_tls_domain:
-        domain_hex = cfg.fake_tls_domain.encode('ascii', errors='ignore').hex()
-        return base + '&secret=ee%s%s' % (cfg.secret, domain_hex)
-    return base + '&secret=dd%s' % cfg.secret
+        secret = 'ee' + cfg.secret + cfg.fake_tls_domain.encode('idna').hex()
+    return 'tg://proxy?' + urlencode({'server': host, 'port': cfg.port, 'secret': secret})
 
 
 def safe_link(config=None) -> str:

@@ -10,6 +10,7 @@
 GPL-проект допустимо.
 
 - Оригинальный проект: <https://github.com/Flowseal/tg-ws-proxy>
+- Версия порта: [v1.12.0, `3fc8b9e`](https://github.com/Flowseal/tg-ws-proxy/commit/3fc8b9ee984fc36f52d59b2323735dc8d681864d)
 - Оригинальная лицензия: MIT, Copyright (c) 2026 Flowseal
 
 Изменения, сделанные при порте в Elyx: удаление CLI/tray и десктопной проверки

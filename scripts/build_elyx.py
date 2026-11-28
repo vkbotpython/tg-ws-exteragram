@@ -13,6 +13,11 @@ import os
 import sys
 import zipfile
 
+if __package__:
+    from .build_plugin import META
+else:
+    from build_plugin import META
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Only these paths belong in the on-device package. Dev files, CI, docs and
@@ -47,7 +52,7 @@ def iter_files(root=ROOT):
 
 
 def build(output=None):
-    output = output or os.path.join(ROOT, 'builds', 'tg_ws_bridge-1.0.0.elyx')
+    output = output or os.path.join(ROOT, 'builds', f"tg_ws_bridge-{META['version']}.elyx")
     os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as zf:
         for full, rel in sorted(iter_files(), key=lambda item: item[1]):

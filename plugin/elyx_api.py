@@ -134,25 +134,27 @@ Custom = _row('Custom')
 # Threading / UI helpers
 # ---------------------------------------------------------------------------
 
-def run_on_ui_thread(fn, *args, **kwargs):
+def run_on_ui_thread(fn, *args, delay=0, **kwargs):
     """Execute ``fn`` on Android's main thread (direct call off-device)."""
     helper = _import([
         ('android_utils', 'run_on_ui_thread'),
         ('client_utils', 'run_on_ui_thread'),
         ('elyx', 'run_on_ui_thread'),
     ], 'run_on_ui_thread')
+    callback = lambda: fn(*args, **kwargs)
     if helper is not None:
-        try:
-            return helper(lambda: fn(*args, **kwargs))
-        except TypeError:
-            return helper(fn, *args, **kwargs)
+        return helper(callback, delay) if delay else helper(callback)
     # Last resort: post to the main thread via Android's Handler.
     try:
         from android.os import Handler, Looper
-        return Handler(Looper.getMainLooper()).post(
-            _Runnable(lambda: fn(*args, **kwargs)))
+        return Handler(Looper.getMainLooper()).postDelayed(_Runnable(callback), delay)
     except Exception:
-        return fn(*args, **kwargs)
+        if delay:
+            timer = threading.Timer(delay / 1000, callback)
+            timer.daemon = True
+            timer.start()
+            return timer
+        return callback()
 
 
 try:
@@ -178,17 +180,20 @@ except Exception:  # pragma: no cover - off device
 def run_on_queue(fn, queue=None, delay=None):
     helper = _import([('client_utils', 'run_on_queue')], 'run_on_queue')
     if helper is not None:
-        try:
-            return helper(fn, queue, delay=delay) if delay is not None else helper(fn, queue)
-        except TypeError:
-            return helper(fn)
+        kwargs = {} if delay is None else {'delay': delay}
+        return helper(fn, **kwargs) if queue is None else helper(fn, queue, **kwargs)
     threading.Thread(target=fn, daemon=True).start()
 
 
 def get_last_fragment():
-    return _import([('client_utils', 'get_last_fragment'),
-                    ('android_utils', 'get_last_fragment')],
-                   'get_last_fragment')()
+    getter = _import([('client_utils', 'get_last_fragment'),
+                      ('android_utils', 'get_last_fragment')], 'get_last_fragment')
+    return getter() if getter is not None else None
+
+
+def get_activity():
+    fragment = get_last_fragment()
+    return fragment.getParentActivity() if fragment is not None else None
 
 
 def get_context():
@@ -205,7 +210,11 @@ def get_context():
                     return ctx
             except Exception:
                 pass
-    return None
+    try:
+        from org.telegram.messenger import ApplicationLoader
+        return ApplicationLoader.applicationContext
+    except ImportError:
+        return None
 
 
 def copy_to_clipboard(text: str) -> bool:
@@ -224,8 +233,7 @@ def copy_to_clipboard(text: str) -> bool:
                 continue
     try:
         from android.content import Context
-        from android import mActivity
-        cm = mActivity.getSystemService(Context.CLIPBOARD_SERVICE)
+        cm = get_context().getSystemService(Context.CLIPBOARD_SERVICE)
         from android.content import ClipData
         cm.setPrimaryClip(ClipData.newPlainText('tg_ws_bridge', str(text)))
         return True
@@ -321,12 +329,14 @@ except Exception:
 def find_class(name):
     if hook_utils is not None:
         try:
-            return hook_utils.find_class(name)
+            cls = hook_utils.find_class(name)
+            if cls is not None:
+                return cls
         except Exception:
             pass
     try:
-        from jnius import autoclass  # type: ignore
-        return autoclass(name)
+        from java import jclass
+        return jclass(name)
     except Exception:
         return None
 

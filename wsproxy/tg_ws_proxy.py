@@ -10,7 +10,7 @@ import hashlib
 import logging
 import socket as _socket
 
-from typing import Optional, Set, Tuple
+from typing import Dict, Optional, Tuple
 
 
 if __name__ == '__main__' and (__package__ is None or __package__ == ''):
@@ -21,8 +21,12 @@ if __name__ == '__main__' and (__package__ is None or __package__ == ''):
 
 from .utils import *
 from .stats import stats
-from .config import proxy_config, parse_dc_ip_list, start_cfproxy_domain_refresh, coerce_domain_list
+from .config import (
+    proxy_config, parse_dc_ip_list, start_cfproxy_domain_refresh,
+    stop_cfproxy_domain_refresh, coerce_domain_list,
+)
 from .bridge import MsgSplitter, CryptoCtx, do_fallback, bridge_ws_reencrypt, reset_tcp_backoff
+from .cf_websocket import reset_cf_timeouts
 from .raw_websocket import set_sock_opts
 from .fake_tls import (
     proxy_to_masking_domain, verify_client_hello, parse_client_hello, build_server_hello,
@@ -36,7 +40,9 @@ try:  # optional dependency: httpx + h2
 except ImportError:  # pragma: no cover
     CfH2Pool = None
 from .network_debug import log_ws_flow
-from .event_loop import install_self_pipe_guard
+from .event_loop import (
+    ClientStreamProtocol, abort_transport, install_proactor_socket_guard, install_self_pipe_guard,
+)
 from ._aes import Cipher, algorithms, modes
 
 
@@ -44,6 +50,7 @@ log = logging.getLogger('tg-mtproto-proxy')
 
 LISTENER_CHECK_INTERVAL = 5.0
 LISTENER_RESTART_DELAY = 1.0
+CLIENT_CLOSE_TIMEOUT = 2.0
 BAD_HANDSHAKE_DRAIN_TIMEOUT = 10.0
 BAD_HANDSHAKE_DRAIN_LIMIT = 64 * 1024
 cf_h2_pool: Optional[CfH2Pool] = None
@@ -350,7 +357,7 @@ async def _handle_client(reader, writer, secret: bytes):
         except Exception:
             pass
 
-        await ws.send(relay_init)
+        await ws.send_init(relay_init)
 
         await bridge_ws_reencrypt(clt_reader, clt_writer, ws, label, ctx,
                                    dc=dc, is_media=is_media,
@@ -382,28 +389,24 @@ async def _handle_client(reader, writer, secret: bytes):
 
 _server_instance = None
 _server_stop_event = None
-_client_tasks: Set[asyncio.Task] = set()
+_client_tasks: Dict[asyncio.Task, asyncio.StreamWriter] = {}
 
 
-async def _run(stop_event: Optional[asyncio.Event] = None):
+async def _run(stop_event: Optional[asyncio.Event] = None, *, on_listening=None):
     global _server_instance, _server_stop_event, cf_h2_pool
-    install_self_pipe_guard(asyncio.get_running_loop())
-    _server_stop_event = stop_event
+    if stop_event is not None and stop_event.is_set():
+        return
+    loop = asyncio.get_running_loop()
+    install_proactor_socket_guard(loop)
+    install_self_pipe_guard(loop)
 
     reset_tcp_backoff()
+    reset_cf_timeouts()
     ws_pool.reset()
     cf_worker_pool.reset()
     _client_tasks.clear()
-    cf_h2_pool = CfH2Pool() if (proxy_config.h2_enabled and CfH2Pool is not None) else None
-    if proxy_config.h2_enabled and CfH2Pool is None:
-        log.warning("HTTP/2 media disabled: httpx/h2 wheels are unavailable")
 
     user_cf_domains = proxy_config.cfproxy_user_domains
-    if user_cf_domains:
-        balancer.update_domains_list(user_cf_domains)
-    else:
-        start_cfproxy_domain_refresh()
-
     secret_bytes = bytes.fromhex(proxy_config.secret)
     stopping = False
 
@@ -425,11 +428,18 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
             w.close()
             return
         task = asyncio.create_task(_handle_client(r, w, secret_bytes))
-        _client_tasks.add(task)
-        task.add_done_callback(_client_tasks.discard)
+        _client_tasks[task] = w
+        task.add_done_callback(lambda done: _client_tasks.pop(done, None))
 
-    server = await asyncio.start_server(client_cb, proxy_config.host, proxy_config.port)
+    def client_protocol():
+        return ClientStreamProtocol(client_cb)
+
+    server = await loop.create_server(client_protocol, proxy_config.host, proxy_config.port)
     _server_instance = server
+    _server_stop_event = stop_event
+    cf_h2_pool = CfH2Pool() if (proxy_config.h2_enabled and CfH2Pool is not None) else None
+    if proxy_config.h2_enabled and CfH2Pool is None:
+        log.warning("HTTP/2 media disabled: httpx/h2 wheels are unavailable")
 
     for sock in server.sockets:
         try:
@@ -443,7 +453,7 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
                f"&port={proxy_config.port}"
                f"&secret=dd{proxy_config.secret}")
     ee_link = ""
-    if ftls:
+    if ftls and on_listening is None:
         domain_hex = ftls.encode('ascii').hex()
         ee_link = (f"tg://proxy?server={link_host}"
                    f"&port={proxy_config.port}"
@@ -452,7 +462,8 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
     log.info("=" * 60)
     log.info("  Telegram MTProto WS Bridge Proxy")
     log.info("  Listening on   %s:%d", proxy_config.host, proxy_config.port)
-    log.info("  Secret:        %s", proxy_config.secret)
+    if on_listening is None:
+        log.info("  Secret:        %s", proxy_config.secret)
     if ftls:
         log.info("  Fake TLS:      %s", ftls)
     log.info("  Target DC IPs:")
@@ -470,12 +481,9 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
     if proxy_config.disable_secure:
         log.info("  No secure:     enabled (port 80 for CF proxy/worker)")
     log.info("=" * 60)
-    log.info("  Connect:")
-    if ftls:
-        log.info("    %s", ee_link)
-    else:
-        log.info("    %s", dd_link)
-    log.info("=" * 60)
+    if on_listening is None:
+        log.info("  Connect:       %s", ee_link if ftls else dd_link)
+        log.info("=" * 60)
 
     async def log_stats():
         next_stats = time.monotonic() + 60
@@ -502,9 +510,6 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
 
     log_stats_task = asyncio.create_task(log_stats())
 
-    await ws_pool.warmup()
-    await cf_worker_pool.warmup()
-
     async def _quiet_cancel(t):
         if not t.done():
             t.cancel()
@@ -515,6 +520,14 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
 
     serve_task = stop_task = watchdog_task = None
     try:
+        if user_cf_domains:
+            balancer.update_domains_list(user_cf_domains)
+        else:
+            start_cfproxy_domain_refresh()
+        await ws_pool.warmup()
+        await cf_worker_pool.warmup()
+        if on_listening is not None:
+            on_listening()
         while True:
             serve_task = asyncio.create_task(server.serve_forever())
             stop_task = (asyncio.create_task(stop_event.wait())
@@ -551,8 +564,8 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
                 pass
             await asyncio.sleep(LISTENER_RESTART_DELAY)
             try:
-                server = await asyncio.start_server(
-                    client_cb, proxy_config.host, proxy_config.port)
+                server = await loop.create_server(
+                    client_protocol, proxy_config.host, proxy_config.port)
             except OSError as exc:
                 log.error("Failed to restart server: %s", repr(exc))
                 break
@@ -567,11 +580,18 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
                         proxy_config.host, proxy_config.port)
     finally:
         stopping = True
+        stop_cfproxy_domain_refresh()
         server.close()
-        clients = list(_client_tasks)
-        for task in clients:
+        clients = _client_tasks.copy()
+        for task, writer in clients.items():
             task.cancel()
-        await asyncio.gather(*clients, return_exceptions=True)
+            writer.close()
+        if clients:
+            await asyncio.wait(clients, timeout=CLIENT_CLOSE_TIMEOUT)
+            for writer in clients.values():
+                if writer.transport.get_write_buffer_size():
+                    abort_transport(writer.transport)
+            await asyncio.gather(*clients, return_exceptions=True)
         for task in (serve_task, watchdog_task, stop_task):
             if task is not None:
                 await _quiet_cancel(task)
@@ -602,7 +622,6 @@ def run_proxy(stop_event: Optional[asyncio.Event] = None):
 # ---------------------------------------------------------------------------
 # Public lifecycle API used by the Elyx plugin runtime.
 #
-# _run() above is the original engine and is kept unchanged (tests rely on it).
 # The plugin drives it on its own event loop in a background thread, so the
 # helpers below are deliberately thin: start() schedules _run() on the calling
 # loop and stop() flips the shared stop event. The runtime owns thread joining
@@ -613,7 +632,7 @@ _engine_task = None
 _engine_stop_event = None
 
 
-async def start(stop_event: Optional[asyncio.Event] = None) -> asyncio.Task:
+async def start(stop_event: Optional[asyncio.Event] = None, *, on_listening=None) -> asyncio.Task:
     """Start the bridge on the current (running) event loop.
 
     Returns the task so callers can await it or attach done callbacks. Calling
@@ -625,7 +644,7 @@ async def start(stop_event: Optional[asyncio.Event] = None) -> asyncio.Task:
     if stop_event is None:
         stop_event = asyncio.Event()
     _engine_stop_event = stop_event
-    _engine_task = asyncio.create_task(_run(stop_event))
+    _engine_task = asyncio.create_task(_run(stop_event, on_listening=on_listening))
     return _engine_task
 
 

@@ -6,7 +6,7 @@ description: >-
   with Cloudflare proxy / Worker / HTTP2 / TCP fallbacks. Port of Flowseal's
   tg-ws-proxy (MIT).
 author: "@avencores"
-version: "1.0.0"
+version: "1.1.0"
 icon: "exteraPlugins/1"
 app_version: ">=12.5.1"
 sdk_version: ">=1.4.5.3"
@@ -22,3 +22,4 @@ requirements:
   - anyio
   - sniffio
   - idna
+  - typing_extensions>=4.16.0; python_version < "3.15"

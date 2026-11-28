@@ -14,7 +14,7 @@ class H2RoutingTest(unittest.IsolatedAsyncioTestCase):
         writer = Mock()
         writer.get_extra_info.return_value = None
         writer.wait_closed = AsyncMock()
-        ws = Mock(send=AsyncMock())
+        ws = Mock(send_init=AsyncMock())
         pool = SimpleNamespace(open=AsyncMock())
         with patch.object(proxy_config, 'dc_redirects', {2: '149.154.167.51'}), \
                 patch.object(proxy_config, 'force_test_dc', False), \
@@ -90,7 +90,8 @@ class H2RoutingTest(unittest.IsolatedAsyncioTestCase):
                         patch.object(bridge, '_cfproxy_worker_fallback', side_effect=route('worker')), \
                         patch.object(bridge, '_tcp_fallback', side_effect=route('tcp')):
                     result = await bridge.do_fallback(
-                        Mock(), Mock(), b'', 'test', 2, test_dc, media, '', Mock(),
+                         Mock(at_eof=lambda: False), Mock(is_closing=lambda: False),
+                         b'', 'test', 2, test_dc, media, '', Mock(),
                         h2_pool=pool, proto_tag=PROTO_TAG_INTERMEDIATE)
                 self.assertTrue(result)
                 self.assertEqual(calls, expected)

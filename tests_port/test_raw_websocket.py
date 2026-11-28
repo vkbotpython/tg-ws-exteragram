@@ -216,7 +216,7 @@ class HandshakeCleanupTest(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
-        writer.close.assert_called_once()
+        writer.transport.abort.assert_called_once()
 
     async def test_failed_upgrade_closes_socket(self):
         for error in (ConnectionResetError(), asyncio.TimeoutError()):
@@ -228,7 +228,7 @@ class HandshakeCleanupTest(unittest.IsolatedAsyncioTestCase):
                         patch('wsproxy.raw_websocket.set_sock_opts'):
                     with self.assertRaises(type(error)):
                         await RawWebSocket.connect('192.0.2.1', 'example.org')
-                writer.close.assert_called_once()
+                writer.transport.abort.assert_called_once()
 
 
 if __name__ == '__main__':

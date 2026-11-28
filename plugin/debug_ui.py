@@ -9,6 +9,7 @@ import logging
 from typing import Optional
 
 from . import elyx_api as sdk
+from .config_bridge import log_level_index, setting
 
 log = logging.getLogger('tg-ws-bridge.ui')
 
@@ -21,21 +22,13 @@ def notify(text: str, kind: str = 'info') -> None:
         'error': sdk.BulletinHelper.show_error,
     }.get(kind, sdk.BulletinHelper.show_info)
     try:
-        fn(str(text))
+        sdk.run_on_ui_thread(fn, str(text))
     except Exception:
         log.info('%s: %s', kind, text)
 
 
 def _activity():
-    fragment = sdk.get_last_fragment()
-    if fragment is not None:
-        try:
-            activity = fragment.getParentActivity()
-            if activity is not None:
-                return activity
-        except Exception:
-            pass
-    return sdk.get_context()
+    return sdk.get_activity()
 
 
 def _text_view(text: str, monospace: bool = True):
@@ -67,10 +60,10 @@ def _text_view(text: str, monospace: bool = True):
             scroll.setBackgroundColor(Color.rgb(24, 24, 26))
         except Exception:
             pass
-        return scroll
+        return scroll, tv
     except Exception as exc:
         log.debug('cannot build native TextView (%r)', exc)
-        return None
+        return None, None
 
 
 def _builder(title: str, body: str):
@@ -79,18 +72,19 @@ def _builder(title: str, body: str):
         builder.set_title(title)
     except Exception:
         pass
-    view = _text_view(body)
+    view, text = _text_view(body)
     if view is not None:
         try:
             builder.set_view(view)
         except Exception:
             builder.set_message(body[:_MAX_DIALOG_CHARS])
+            text = None
     else:
         try:
             builder.set_message(body[:_MAX_DIALOG_CHARS])
         except Exception:
             pass
-    return builder
+    return builder, text
 
 
 def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
@@ -98,7 +92,7 @@ def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
     def _render():
         minimum = getattr(logging, level.upper(), logging.INFO)
         body = bus.text(limit=limit, min_level=minimum) or '(no log records)'
-        builder = _builder('Bridge logs (%s, last %d)' % (level, limit), body)
+        builder, _ = _builder('Bridge logs (%s, last %d)' % (level, limit), body)
 
         def _refresh(b, _w):
             try:
@@ -130,7 +124,7 @@ def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
             except Exception:
                 pass
             try:
-                plugin.set_setting('log_level', next_level)
+                plugin.set_setting('log_level', log_level_index(next_level), reload_settings=True)
             except Exception:
                 pass
             bus.set_level(next_level)
@@ -182,25 +176,26 @@ def status_text(status: dict) -> str:
     ])
 
 
-def show_status(plugin, runtime, controller=None, refresh=None) -> None:
-    status = runtime.status()
-    body = status_text(status)
-
+def show_status(plugin, runtime, controller=None, *, is_active=lambda: True) -> None:
     def _render():
-        builder = _builder('Bridge status & statistics', body)
+        builder, display = _builder('Bridge status & statistics', status_text(runtime.status()))
+
+        def tick():
+            dialog = builder.get_dialog()
+            if is_active() and dialog is not None and dialog.isShowing():
+                display.setText(status_text(runtime.status()))
+                sdk.run_on_ui_thread(tick, delay=5000)
 
         def _refresh(b, _w):
             try:
                 b.dismiss()
             except Exception:
                 pass
-            if refresh is not None:
-                refresh()
             sdk.run_on_ui_thread(lambda: show_status(
-                plugin, runtime, controller, refresh))
+                plugin, runtime, controller, is_active=is_active))
 
         def _copy(b, _w):
-            sdk.copy_to_clipboard(body)
+            sdk.copy_to_clipboard(status_text(runtime.status()))
             try:
                 b.dismiss()
             except Exception:
@@ -214,7 +209,7 @@ def show_status(plugin, runtime, controller=None, refresh=None) -> None:
             except Exception:
                 pass
             def _show_dump():
-                dump_builder = _builder('Proxy configuration dump', text)
+                dump_builder, _ = _builder('Proxy configuration dump', text)
                 dump_builder.set_negative_button('Close',
                                                  lambda bb, _w: bb.dismiss())
                 dump_builder.show()
@@ -227,5 +222,7 @@ def show_status(plugin, runtime, controller=None, refresh=None) -> None:
         builder.set_items(['Dump proxy config'], lambda b, i: _dump(b, i))
         builder.set_cancelable(True)
         builder.show()
+        if display is not None and hasattr(builder, 'get_dialog') and setting(plugin, 'status_autorefresh'):
+            sdk.run_on_ui_thread(tick, delay=5000)
 
     sdk.run_on_ui_thread(_render)

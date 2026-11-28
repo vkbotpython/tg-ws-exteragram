@@ -27,6 +27,9 @@ class ProxyRuntime:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._task: Optional[asyncio.Task] = None
         self._stop_event: Optional[asyncio.Event] = None
+        self._startup = threading.Event()
+        self._ready = False
+        self._stopping = False
         self._started_at: Optional[float] = None
         self._stopped_at: Optional[float] = None
         self._last_error: Optional[str] = None
@@ -35,8 +38,7 @@ class ProxyRuntime:
 
     def is_running(self) -> bool:
         with self._lock:
-            return bool(self._thread and self._thread.is_alive()
-                        and self._loop and not self._loop.is_closed())
+            return self._ready and not self._stopping
 
     def uptime(self) -> float:
         with self._lock:
@@ -76,46 +78,54 @@ class ProxyRuntime:
 
     # -- lifecycle ---------------------------------------------------------
 
-    def start(self) -> bool:
-        """Start the engine. Safe to call repeatedly; returns False on failure."""
+    def start(self, timeout: float = 15.0) -> bool:
+        """Wait for the listener to bind, or report its startup error."""
         with self._lock:
-            if self.is_running():
-                log.debug('runtime already running')
-                return True
-            if self._thread is not None and self._thread.is_alive():
-                # A previous loop is tearing down; give it a moment.
-                self._thread.join(timeout=2)
-            self._last_error = None
-            self._stopped_at = None
-            thread = threading.Thread(
-                target=self._thread_main, daemon=True,
-                name='tg-ws-bridge-engine',
-            )
-            self._thread = thread
-            thread.start()
-            # Wait briefly for the loop to come up so a synchronous caller
-            # can immediately report status.
-            deadline = time.monotonic() + 3
-            while self._loop is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-            return self.is_running()
+            if self._stopping:
+                return False
+            if self._thread is None or not self._thread.is_alive():
+                self._startup = threading.Event()
+                self._last_error = None
+                self._started_at = self._stopped_at = None
+                self._thread = threading.Thread(
+                    target=self._thread_main, daemon=True, name='tg-ws-bridge-engine')
+                self._thread.start()
+            startup = self._startup
+        if not startup.wait(timeout):
+            with self._lock:
+                if startup is not self._startup:
+                    return False
+                if self._ready and not self._stopping:
+                    return True
+                self._last_error = 'Timed out waiting for the bridge listener'
+                self._request_stop()
+            return False
+        with self._lock:
+            return startup is self._startup and self.is_running()
 
     def _thread_main(self) -> None:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        with self._lock:
-            self._loop = loop
-            self._stop_event = asyncio.Event()
-            self._started_at = time.monotonic()
-        stop_event = self._stop_event
+        def listening():
+            with self._lock:
+                if not self._stopping:
+                    self._ready = True
+                    self._started_at = time.monotonic()
+                self._startup.set()
 
         async def _runner():
-            engine = await tg_ws_proxy.start(stop_event)
-            self._task = engine
-            await engine
+            with self._lock:
+                if self._stopping:
+                    return
+                self._loop = asyncio.get_running_loop()
+                self._stop_event = asyncio.Event()
+                self._task = await tg_ws_proxy.start(self._stop_event, on_listening=listening)
+            try:
+                await self._task
+            finally:
+                with self._lock:
+                    self._ready = False
 
         try:
-            loop.run_until_complete(_runner())
+            asyncio.run(_runner())
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -123,84 +133,46 @@ class ProxyRuntime:
                 self._last_error = repr(exc)
             log.exception('proxy engine stopped with an error: %s', exc)
         finally:
+            tg_ws_proxy.reset_engine_state()
             with self._lock:
                 self._stopped_at = time.monotonic()
-                self._task = None
-            try:
-                pending = asyncio.all_tasks(loop)
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    loop.run_until_complete(
-                        asyncio.gather(*pending, return_exceptions=True))
-            except Exception:
-                pass
-            try:
-                loop.close()
-            except Exception:
-                pass
-            with self._lock:
                 self._loop = None
                 self._stop_event = None
                 self._task = None
+                self._ready = self._stopping = False
+                self._thread = None
+                self._startup.set()
+
+    def _request_stop(self) -> None:
+        self._stopping = True
+        self._startup.set()
+        if self._loop is None or self._loop.is_closed():
+            return
+        task, event, ready = self._task, self._stop_event, self._ready
+
+        def request():
+            event.set()
+            if not ready and task is not None:
+                task.cancel()
+
+        try:
+            self._loop.call_soon_threadsafe(request)
+        except RuntimeError:
+            pass
 
     def stop(self, timeout: float = 8.0) -> bool:
         """Request graceful shutdown and join the thread."""
         with self._lock:
-            loop = self._loop
-            event = self._stop_event
             thread = self._thread
-            if loop is None or loop.is_closed():
-                self._mark_stopped()
+            if thread is None:
                 return True
-
-            def _request():
-                try:
-                    tg_ws_proxy.stop()
-                except Exception:
-                    pass
-                if event is not None:
-                    event.set()
-
-            try:
-                loop.call_soon_threadsafe(_request)
-            except RuntimeError:
-                self._mark_stopped()
-                return True
-
-        if thread is not None:
-            thread.join(timeout=timeout)
-            if thread.is_alive() and loop is not None and not loop.is_closed():
-                # Forced path: cancel every task and stop the loop.
-                def _force():
-                    try:
-                        tg_ws_proxy.stop()
-                    except Exception:
-                        pass
-                    for task in asyncio.all_tasks(loop):
-                        task.cancel()
-                    loop.stop()
-
-                try:
-                    loop.call_soon_threadsafe(_force)
-                except RuntimeError:
-                    pass
-                thread.join(timeout=2.0)
-        with self._lock:
-            self._mark_stopped()
-        return not (thread is not None and thread.is_alive())
-
-    def _mark_stopped(self) -> None:
-        if self._stopped_at is None:
-            self._stopped_at = time.monotonic()
-        self._task = None
-        self._loop = None
-        self._stop_event = None
-        tg_ws_proxy.reset_engine_state()
+            if not self._stopping:
+                self._request_stop()
+        thread.join(timeout=timeout)
+        return not thread.is_alive()
 
     def restart(self) -> bool:
-        self.stop()
-        return self.start()
+        return self.stop() and self.start()
 
 
 # ---------------------------------------------------------------------------
@@ -222,9 +194,9 @@ def get_runtime(owner_id: str = 'tg_ws_bridge') -> ProxyRuntime:
 
 def release_runtime(owner_id: str = 'tg_ws_bridge') -> None:
     with _registry_lock:
-        runtime = _runtimes.pop(owner_id, None)
-    if runtime is not None:
-        runtime.stop()
+        runtime = _runtimes.get(owner_id)
+        if runtime is not None and runtime.stop():
+            _runtimes.pop(owner_id)
 
 
 def stop_all() -> None:

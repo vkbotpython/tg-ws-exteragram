@@ -2,18 +2,27 @@
 import asyncio
 import logging
 import os
+import socket
+import subprocess
 import sys
+import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from wsproxy import _aes
+from wsproxy.config import proxy_config
 from vendor.pyaes import AES
-from plugin import config_bridge, telegram_proxy
+from plugin import config_bridge, elyx_api, telegram_proxy
+from plugin.crypto_backend import _JavaCtrStream
 from plugin.logbus import LogBus
 from plugin.runtime import ProxyRuntime
+from main import TgWsBridgePlugin
+from scripts.build_plugin import build
 
 
 class _FakePlugin:
@@ -82,6 +91,21 @@ class AesBackendTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _aes.modes.CTR(b'x' * 15)
 
+    def test_java_ctr_handles_partial_blocks_and_counter_wrap(self):
+        key = bytes(range(32))
+        iv = bytes([255]) * 16
+        aes = AES(key)
+
+        def encrypt_blocks(counters):
+            raw = b''.join(aes.encrypt(counters[i:i + 16]) for i in range(0, len(counters), 16))
+            return [value if value < 128 else value - 256 for value in raw]
+
+        _aes.set_backend('pyaes')
+        java = _JavaCtrStream(SimpleNamespace(doFinal=encrypt_blocks), iv)
+        portable = _aes.Cipher(_aes.algorithms.AES(key), _aes.modes.CTR(iv)).encryptor()
+        for data in (b'a' * 3, b'', b'b' * 20, b'c' * 29, b'd' * 17):
+            self.assertEqual(java.update(data), portable.update(data))
+
     def tearDown(self):
         _aes.set_backend(None)
 
@@ -123,7 +147,7 @@ class ConfigBridgeTest(unittest.TestCase):
         self.assertEqual(cfg.cfproxy_worker_domains,
                          ['w1.example', 'w2.example'])
         self.assertTrue(cfg.disable_secure)
-        self.assertEqual(os.environ['TGWS_OFFLINE'], '1')
+        self.assertTrue(cfg.offline)
 
     def test_bad_dc_entry_is_reported_without_crash(self):
         plugin = _FakePlugin(dc_ips='not-a-dc')
@@ -140,6 +164,15 @@ class ConfigBridgeTest(unittest.TestCase):
         ee = config_bridge.build_deeplink(cfg)
         self.assertIn('&secret=ee' + 'ab' * 16 + b'example.com'.hex(), ee)
         self.assertNotIn('ab' * 16, config_bridge.safe_link(cfg))
+
+    def test_reading_link_does_not_mutate_active_listener_settings(self):
+        before = vars(proxy_config).copy()
+        cfg, errors = config_bridge.read_config(_FakePlugin(
+            listen_host='::', listen_port='2443', fake_tls_domain='пример.рф'))
+        self.assertEqual(vars(proxy_config), before)
+        self.assertEqual(errors, [])
+        self.assertEqual(cfg.fake_tls_domain, 'xn--e1afmkfd.xn--p1ai')
+        self.assertIn('server=%3A%3A1&port=2443&secret=ee', config_bridge.build_deeplink(cfg))
 
 
 class LogBusTest(unittest.TestCase):
@@ -178,12 +211,124 @@ class RuntimeTest(unittest.TestCase):
         runtime = ProxyRuntime('test-owner-2')
         self.assertTrue(runtime.stop(timeout=0.2))
 
+    def test_start_waits_for_bound_socket_and_reports_bind_errors(self):
+        runtime = ProxyRuntime('test-listener')
+        self.addCleanup(runtime.stop)
+        with socket.socket() as busy:
+            busy.bind(('127.0.0.1', 0))
+            busy.listen()
+            port = busy.getsockname()[1]
+            with patch.multiple(proxy_config, host='127.0.0.1', port=port,
+                                pool_size=0, offline=True, fallback_cfproxy=False,
+                                fake_tls_domain='', cfproxy_worker_domains=[]):
+                self.assertFalse(runtime.start())
+                self.assertIsNotNone(runtime.last_error())
+                busy.close()
+                self.assertTrue(runtime.start())
+                with socket.create_connection(('127.0.0.1', port), timeout=1):
+                    self.assertTrue(runtime.is_running())
+                self.assertTrue(runtime.restart())
+                self.assertTrue(runtime.stop())
+                self.assertFalse(runtime.is_running())
+                with self.assertRaises(OSError):
+                    socket.create_connection(('127.0.0.1', port), timeout=1)
+
 
 class ProxyControllerTest(unittest.TestCase):
     def test_dump_and_restore_are_safe_off_device(self):
         controller = telegram_proxy.ProxyController(_FakePlugin())
         self.assertIsInstance(controller.dump(), str)
         self.assertFalse(controller.restore())
+
+    def test_proxy_restores_original_after_restart_but_preserves_manual_change(self):
+        api = Mock()
+        previous = (False, object(), 'previous')
+        first = (True, object(), 'first')
+        second = (True, object(), 'second')
+        chosen = (True, object(), 'chosen outside the bridge')
+        cfg, _ = config_bridge.read_config(_FakePlugin(secret='ab' * 16))
+        with patch.object(telegram_proxy, '_ClientProxy', return_value=api):
+            controller = telegram_proxy.ProxyController(_FakePlugin())
+            api.current.side_effect = [previous, first, second, previous, chosen]
+            api.prepare.side_effect = [first, second, first]
+            self.assertTrue(controller.apply(cfg))
+            self.assertTrue(controller.apply(cfg))
+            self.assertTrue(controller.restore())
+            api.commit.assert_called_with(previous)
+            self.assertTrue(controller.apply(cfg))
+            self.assertFalse(controller.restore())
+            api.commit.assert_called_with(first)
+            self.assertEqual(api.commit.call_count, 4)
+            self.assertNotIn(cfg.secret, controller.dump())
+
+
+class SdkCompatibilityTest(unittest.TestCase):
+    def test_rows_use_exteragram_callback_signatures(self):
+        plugin = TgWsBridgePlugin()
+        plugin.set_setting('log_level', 'WARNING')  # Stored by the old release.
+        plugin.on_settings_change = Mock()
+        plugin.controller = Mock()
+        rows = plugin.create_settings()
+        entries = {row.key: row for row in rows if hasattr(row, 'key')}
+        self.assertEqual(entries['log_level'].default, 2)
+        self.assertIsInstance(entries['listen_port'].default, str)
+        entries['log_level'].on_change(0)
+        plugin.on_settings_change.assert_called_once_with('log_level', 0)
+        next(row for row in rows if getattr(row, 'text', '') == 'Open tg://proxy').on_click(object())
+        self.assertTrue(plugin.controller.open_link.call_args.args[0].startswith('tg://proxy?'))
+
+    def test_queue_uses_sdk_default_queue(self):
+        task = Mock()
+
+        def post(fn, queue='pluginsQueue', delay=0):
+            self.assertEqual(queue, 'pluginsQueue')
+            self.assertEqual(delay, 0)
+            fn()
+
+        with patch.object(elyx_api, '_import', return_value=post):
+            elyx_api.run_on_queue(task)
+        task.assert_called_once_with()
+
+    def test_standalone_bundle_loads_without_pip_or_global_project_module_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = build(os.path.join(tmp, 'tg_ws_bridge.plugin'))
+            code = '''
+import importlib.machinery, importlib.util, inspect, sys, tempfile
+from pathlib import Path
+from types import ModuleType
+
+tempfile.tempdir = sys.argv[2]
+for name in ('main', 'wsproxy', 'plugin', 'vendor'):
+    sys.modules[name] = ModuleType(name)
+loader = importlib.machinery.SourceFileLoader('tg_ws_bridge', sys.argv[1])
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+assert module.__requirements__ == []
+assert [name for name, obj in inspect.getmembers(module, inspect.isclass)
+        if name.endswith('Plugin')] == ['TgWsBridgePlugin']
+import anyio, httpx, h2
+assert all(Path(dep.__file__).is_relative_to(sys.argv[2]) for dep in (httpx, h2))
+plugin = module.TgWsBridgePlugin()
+assert all(isinstance(row.default, int) for row in plugin.create_settings()
+           if getattr(row, 'key', '') == 'log_level')
+import socket
+with socket.socket() as available:
+    available.bind(('127.0.0.1', 0))
+    port = available.getsockname()[1]
+for key, value in {'listen_port': port, 'pool_size': 0, 'offline': True,
+                   'fallback_cfproxy': False, 'auto_apply_proxy': False}.items():
+    plugin.set_setting(key, value)
+plugin.on_plugin_load()
+try:
+    assert plugin.runtime.is_running(), plugin.runtime.last_error()
+    with socket.create_connection(('127.0.0.1', port), timeout=1):
+        pass
+finally:
+    plugin.on_plugin_unload()
+assert not plugin.runtime.is_running()
+'''
+            subprocess.run([sys.executable, '-I', '-S', '-B', '-c', code, output, tmp],
+                           cwd=tmp, check=True, timeout=20)
 
 
 if __name__ == '__main__':

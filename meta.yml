@@ -4,7 +4,7 @@ description: >-
   Local MTProto WebSocket bridge for exteraGram. Port of Flowseal's
   tg-ws-proxy (MIT), with in-plugin logs and status UI.
 author: "@avencores"
-version: "1.0.0"
+version: "1.1.0"
 icon: "exteraPlugins/1"
 app_version: ">=12.5.1"
 sdk_version: ">=1.4.5.3"
@@ -13,3 +13,4 @@ requirements:
   - certifi
   - httpx[http2]==0.28.1
   - h2>=4,<5
+  - typing_extensions>=4.16.0; python_version < "3.15"

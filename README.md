@@ -17,14 +17,14 @@
 
 **Локальный мост MTProto → WebSocket в виде одного файла `.plugin` для exteraGram / AyuGram.**
 
-Порт [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) (MIT) на Python 3.11 / Chaquopy. Плагин принимает обфусцированные сессии Telegram на `127.0.0.1:1443`, извлекает ID DC из пакета инициализации и передаёт трафик через WebSocket/TLS на `kwsN.web.telegram.org`, с fallback'ами на Cloudflare proxy / Worker / HTTP2 / TCP.
+Порт [Flowseal/tg-ws-proxy v1.12.0](https://github.com/Flowseal/tg-ws-proxy/releases/tag/v1.12.0) (MIT) на Python 3.11 / Chaquopy. Плагин принимает обфусцированные сессии Telegram на `127.0.0.1:1443`, извлекает ID DC из пакета инициализации и передаёт трафик через WebSocket/TLS на `kwsN.web.telegram.org`, с fallback'ами на Cloudflare proxy / Worker / HTTP2 / TCP.
 
 Вся отладка — логи, живая статистика и дамп конфигурации прокси — доступна прямо из настроек плагина. **adb не требуется.**
 
 ## Возможности
 
-- Полный паритет протокольной логики с оригинальным прокси (`proxy/*` → `wsproxy/`)
-- Автоматическое включение прокси через рефлексию с фолбэком на `tg://proxy`
+- Ядро Flowseal в `wsproxy/` с адаптациями для Android и фонового запуска
+- Автоматическое включение через API прокси exteraGram с фолбэком на `tg://proxy`
 - AES-CTR с цепочкой бэкендов: Java JCE → `cryptography` → чистый Python → OpenSSL
 - В комплекте чистые Python-зависимости (wheels) — без компилятора и нативных модулей на устройстве
 - Фоновый asyncio-цикл в отдельном потоке: корректный stop/restart и защита от утечек при hot-reload
@@ -36,8 +36,8 @@
 1. Скачайте `tg_ws_bridge-*.plugin` из [Releases](../../releases) или соберите файл самостоятельно (см. ниже).
 2. Отправьте файл в «Избранное» в exteraGram и откройте его → **Install Plugin**.
 3. Откройте настройки плагина. 32-символьный hex-секрет создаётся автоматически.
-4. Оставьте **Enabled** включённым. При включённом **Apply proxy automatically** плагин сначала пытается рефлексию; если API прокси в этой сборке неизвестен — открывает `tg://proxy` для подтверждения.
-5. Откройте **Status and statistics**: `RUNNING`, растущие счётчики `total` / `up` / `down` и строка `DCx -> WS pool hit` в **Logs** подтверждают работу моста.
+4. Оставьте **Enabled** включённым. При включённом **Apply proxy automatically** плагин использует API прокси клиента; если API недоступен, плагин открывает `tg://proxy` для подтверждения.
+5. Откройте **Status and statistics**: `RUNNING` означает, что локальный порт открыт, а растущие счётчики `up` / `down` показывают, что через мост идёт трафик.
 
 Для ручного подключения используйте **Open tg://proxy** или **Copy tg://proxy link**.
 
@@ -60,13 +60,13 @@ workflow `release` публикует `.plugin` в Releases.
 
 ```bash
 python scripts/build_plugin.py
-# builds/tg_ws_bridge-1.0.0.plugin
+# builds/tg_ws_bridge-1.1.0.plugin
 ```
 
 Альтернативный multi-file формат `.elyx` остаётся доступным:
 
 ```bash
-python scripts/build_elyx.py                    # builds/tg_ws_bridge-1.0.0.elyx
+python scripts/build_elyx.py                    # builds/tg_ws_bridge-1.1.0.elyx
 python -c "from scripts.build_elyx import verify; verify()"
 ```
 
@@ -75,7 +75,7 @@ python -c "from scripts.build_elyx import verify; verify()"
 ```bash
 pip download --only-binary=:all: --platform any --python-version 3.11 \
   --implementation cp --abi none --dest wheels \
-  "httpx[http2]==0.28.1" certifi sniffio
+  "httpx[http2]==0.28.1" certifi sniffio "typing_extensions>=4.16.0"
 ```
 
 ## Структура репозитория
@@ -87,10 +87,10 @@ meta.yml            копия для совместимости со стары
 main.py             TgWsBridgePlugin(BasePlugin)
 plugin/             совместимость с SDK, рантайм, мост настроек, хук прокси,
                     лог-шина, дебаг-UI, криптобэкенд
-wsproxy/            портированное ядро прокси (протокольная логика не изменена)
+wsproxy/            ядро Flowseal v1.12.0 с адаптациями для Chaquopy
 vendor/pyaes/       чистый Python AES (проверен по NIST-векторам)
 wheels/             certifi, httpx, httpcore, h11, h2, hpack, hyperframe,
-                    anyio, sniffio, idna (все py3-none-any)
+                     anyio, sniffio, idna, typing_extensions (все py3-none-any)
 strings/ locales/   строки en/ru (YAML для Elyx, JSON для совместимости)
 assets/cacert.pem   bundled CA-бандл для Chaquopy
 docs/PLAN.ru.md     исходный план реализации
@@ -105,14 +105,13 @@ python -m pip install -r requirements-dev.txt
 python -m pytest tests_port -q
 ```
 
-Текущий результат: **230 passed, 415 subtests passed** (Python 3.11+).
 CI прогоняет тесты на Python 3.11, 3.12 и 3.13.
 
 ### AES-бэкенд
 
 Выбирается автоматически, переопределяется через `TGWS_AES_BACKEND=java|cryptography|pyaes|openssl`:
 
-1. `java` — `javax.crypto.Cipher("AES/CTR/NoPadding")` (предпочтительно на Android)
+1. `java` — AES-CTR на базе Java JCE (предпочтительно на Android)
 2. `cryptography` — ПК / тесты
 3. `pyaes` — встроенный чистый Python (проверен по NIST-векторам)
 4. `openssl` — ctypes-обёртка над libcrypto
@@ -121,7 +120,7 @@ CI прогоняет тесты на Python 3.11, 3.12 и 3.13.
 
 ## Ограничения и примечания
 
-- Точная сигнатура `ConnectionsManager.setProxySettings(...)` отличается в разных сборках exteraGram. Для интроспекции используйте **Dump proxy configuration** в дебаг-меню; фолбэк `tg://proxy` работает всегда.
+- **Dump proxy configuration** показывает, какой API прокси использован и произошла ли ошибка. При ручном подтверждении `tg://proxy` клиент сам управляет выбранным прокси.
 - Doze / убийство процесса может остановить слушатель. Плагин перезапускает его на `START`/`RESUME`; если порт 1443 занят — измените его в настройках.
 - HTTP/2 для медиа требует bundled wheels; без них мост автоматически использует WS/CF/TCP.
 - Fake TLS требует TLS 1.3 в системном `ssl`; иначе используются случайные размеры ApplicationData.

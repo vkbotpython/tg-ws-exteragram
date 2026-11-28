@@ -8,16 +8,8 @@ runs on a private asyncio loop in a background thread; all client-facing work
 from __future__ import annotations
 
 import logging
-import os
-import sys
 import threading
 from typing import List
-
-# The Elyx loader may import main.py from a different CWD; make the sibling
-# packages (plugin/, wsproxy/, vendor/) resolvable explicitly.
-_ROOT = os.path.dirname(os.path.abspath(__file__))
-if _ROOT not in sys.path:
-    sys.path.insert(0, _ROOT)
 
 from plugin import elyx_api as sdk
 from plugin import config_bridge, crypto_backend, debug_ui
@@ -29,57 +21,19 @@ BasePlugin = sdk.BasePlugin
 log = logging.getLogger('tg-ws-bridge.plugin')
 
 
-class _StatusTimer:
-    """Optional periodic status snapshot; opt-in via 'status_autorefresh'."""
-
-    def __init__(self, plugin, runtime, interval: float = 5.0):
-        self.plugin = plugin
-        self.runtime = runtime
-        self.interval = interval
-        self._stop = threading.Event()
-        self._thread = None
-
-    def start(self):
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._run, daemon=True, name='tg-ws-bridge-status')
-        self._thread.start()
-
-    def _run(self):
-        from plugin.debug_ui import status_text
-        while not self._stop.wait(self.interval):
-            try:
-                if not config_bridge.setting(self.plugin, 'status_autorefresh'):
-                    continue
-                text = status_text(self.runtime.status())
-                try:
-                    self.plugin.set_setting('status_snapshot', text,
-                                            reload_settings=False)
-                except TypeError:
-                    self.plugin.set_setting('status_snapshot', text)
-            except Exception:
-                pass
-
-    def stop(self):
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-            self._thread = None
-
-
 class TgWsBridgePlugin(BasePlugin):
     """Main plugin class discovered by the Elyx loader."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.id = getattr(self, 'id', 'tg_ws_bridge') or 'tg_ws_bridge'
-        self.logger = getattr(self, 'logger', None) or log
         self.runtime = get_runtime(self.id)
         self.controller = ProxyController(self)
         self.bus = None
-        self._timer = None
+        self._lock = threading.RLock()
+        self._loaded = False
+        self._paused = False
+        self._last_prompt = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -90,54 +44,39 @@ class TgWsBridgePlugin(BasePlugin):
             crypto_backend.install_java_backend()
             capacity = config_bridge._as_int(
                 config_bridge.setting(self, 'log_buffer'), 500)
-            level = str(config_bridge.setting(self, 'log_level') or 'INFO')
-            self.bus = get_bus(capacity=capacity, min_level=level)
+            self.bus = get_bus(capacity=capacity, min_level=self._log_level())
             self.bus.install()
-
-            cfg, errors = config_bridge.apply_config(self)
-            for err in errors:
-                self.logger.warning('config: %s', err)
-            self.logger.info('config applied: %s', config_bridge.describe(cfg))
-            self.logger.info('connect link: %s', config_bridge.safe_link(cfg))
-
-            if config_bridge.setting(self, 'enabled'):
-                if self.runtime.start():
-                    self.logger.info('bridge started')
-                    if config_bridge.setting(self, 'auto_apply_proxy'):
-                        self._apply_proxy_async(cfg)
-                else:
-                    self.logger.error('bridge failed to start')
-                    debug_ui.notify('Bridge failed to start', 'error')
-
-            self._timer = _StatusTimer(self, self.runtime)
-            self._timer.start()
+            self._loaded = True
+            config_bridge.ensure_secret(self)
+            if self._enabled():
+                self._start_bridge()
         except Exception as exc:
-            self.logger.exception('on_plugin_load failed: %s', exc)
-            debug_ui.notify('tg_ws_bridge load error: %s' % exc, 'error')
+            log.exception('on_plugin_load failed: %s', exc)
+            debug_ui.notify('tg_ws_bridge load error', 'error')
 
     def on_plugin_unload(self) -> None:
-        # Everything must be undone here: Elyx reloads in-process and leaves
-        # dead threads / occupied ports otherwise.
-        try:
-            if self._timer is not None:
-                self._timer.stop()
-                self._timer = None
+        with self._lock:
+            self._loaded = False
             if config_bridge.setting(self, 'restore_proxy_on_unload'):
-                try:
-                    self.controller.restore()
-                except Exception:
-                    pass
-            if self.runtime is not None:
-                self.runtime.stop()
-            if self.bus is not None:
-                self.bus.close()
-            reset_bus()
+                self.controller.restore()
             release_runtime(self.id)
-        except Exception as exc:
-            try:
-                self.logger.exception('on_plugin_unload failed: %s', exc)
-            except Exception:
-                pass
+            reset_bus()
+            self.bus = None
+
+    def _enabled(self):
+        return config_bridge._as_bool(config_bridge.setting(self, 'enabled'))
+
+    def _log_level(self):
+        index = config_bridge.log_level_index(config_bridge.setting(self, 'log_level'))
+        return config_bridge.LOG_LEVELS[index]
+
+    def _submit(self, action):
+        def work():
+            with self._lock:
+                if self._loaded:
+                    action()
+
+        return sdk.run_on_queue(work)
 
     def on_app_event(self, event) -> None:
         """START / STOP / PAUSE / RESUME from the client lifecycle."""
@@ -146,32 +85,41 @@ class TgWsBridgePlugin(BasePlugin):
             name = str(name).upper()
         except Exception:
             return
-        enabled = bool(config_bridge.setting(self, 'enabled'))
-        if 'STOP' in name and 'PAUSE' not in name:
-            self.runtime.stop()
-        elif ('START' in name or 'RESUME' in name) and enabled:
-            if not self.runtime.is_running():
-                config_bridge.apply_config(self)
-                self.runtime.start()
+        if name == 'STOP':
+            self._submit(self._stop_bridge)
+        elif name in ('START', 'RESUME'):
+            self._submit(self._start_if_enabled)
+
+    def _start_if_enabled(self):
+        if self._enabled() and not self._paused:
+            self._start_bridge()
 
     def on_settings_change(self, key: str, value) -> None:
-        """React to setting changes without forcing a full settings reload."""
+        self._submit(lambda: self._setting_changed(key, value))
+
+    def _setting_changed(self, key, value):
         if key in ('listen_port', 'listen_host', 'secret', 'pool_size',
                    'buf_kb', 'dc_ips', 'fake_tls_domain', 'force_test_dc',
                    'proxy_protocol', 'fallback_cfproxy', 'cfproxy_domains',
                    'cfproxy_worker_domains', 'h2_enabled', 'disable_secure',
                    'offline'):
-            if self.runtime.is_running() and config_bridge.setting(self, 'enabled'):
-                self._restart_async()
+            if self.runtime.is_running():
+                self._restart_bridge()
         elif key == 'enabled':
-            if value and not self.runtime.is_running():
-                config_bridge.apply_config(self)
-                self.runtime.start()
-            elif not value:
-                self.runtime.stop()
+            self._paused = not config_bridge._as_bool(value)
+            if self._paused:
+                self._stop_bridge()
+            else:
+                self._start_bridge()
+        elif key == 'auto_apply_proxy' and self.runtime.is_running():
+            if config_bridge._as_bool(value):
+                self._apply_proxy(config_bridge.proxy_config)
+            else:
+                self.controller.restore()
+                self._last_prompt = None
         elif key == 'log_level':
             if self.bus is not None:
-                self.bus.set_level(str(value))
+                self.bus.set_level(config_bridge.LOG_LEVELS[config_bridge.log_level_index(value)])
         elif key == 'log_buffer':
             if self.bus is not None:
                 self.bus.set_capacity(config_bridge._as_int(value, 500))
@@ -180,33 +128,49 @@ class TgWsBridgePlugin(BasePlugin):
     # Proxy integration
     # ------------------------------------------------------------------
 
-    def _apply_proxy_async(self, cfg=None):
-        def _work():
-            config = cfg or config_bridge.proxy_config
-            ok = False
-            try:
-                ok = self.controller.apply(config)
-            except Exception as exc:
-                self.logger.warning('proxy reflection failed: %r', exc)
-            if not ok:
-                link = config_bridge.build_deeplink(config)
-                self.logger.info('opening deeplink fallback: %s',
-                                 config_bridge.safe_link(config))
-                debug_ui.notify('Confirm the proxy connection in the dialog',
-                                'info')
-                self.controller.open_link(link)
+    def _apply_proxy(self, cfg):
+        if self.controller.apply(cfg):
+            self._last_prompt = None
+            return
+        link = config_bridge.build_deeplink(cfg)
+        if sdk.is_device() and self._last_prompt != link:
+            log.info('Opening proxy dialog: %s', config_bridge.safe_link(cfg))
+            self._last_prompt = link
+            self.controller.open_link(link, is_current=lambda: (
+                self._loaded and self.runtime.is_running() and self._last_prompt == link))
 
-        sdk.run_on_queue(_work)
+    def _start_bridge(self, *, apply_proxy=True):
+        if self.runtime.is_running():
+            return True
+        if not self.runtime.stop():
+            log.error('Previous bridge is still stopping')
+            return False
+        cfg, errors = config_bridge.apply_config(self)
+        for error in errors:
+            log.warning('config: %s', error)
+        if not self.runtime.start():
+            self.controller.restore()
+            log.error('Bridge failed to start: %s', self.runtime.last_error())
+            debug_ui.notify('Bridge failed to start', 'error')
+            return False
+        log.info('Bridge started: %s', config_bridge.describe(cfg))
+        if apply_proxy and config_bridge._as_bool(config_bridge.setting(self, 'auto_apply_proxy')):
+            self._apply_proxy(cfg)
+        return True
 
-    def _restart_async(self):
-        def _work():
-            cfg, errors = config_bridge.apply_config(self)
-            for err in errors:
-                self.logger.warning('config: %s', err)
-            self.runtime.restart()
-            self.logger.info('bridge restarted: %s', config_bridge.describe(cfg))
+    def _stop_bridge(self):
+        self._last_prompt = None
+        self.controller.restore()
+        return self.runtime.stop()
 
-        sdk.run_on_queue(_work)
+    def _restart_bridge(self):
+        current = config_bridge.build_deeplink()
+        pending, _ = config_bridge.read_config(self)
+        endpoint_changed = not self.runtime.is_running() or config_bridge.build_deeplink(pending) != current
+        if not self.runtime.stop():
+            debug_ui.notify('Previous bridge is still stopping', 'error')
+            return False
+        return self._start_bridge(apply_proxy=endpoint_changed)
 
     # ------------------------------------------------------------------
     # Settings screen
@@ -214,165 +178,143 @@ class TgWsBridgePlugin(BasePlugin):
 
     def create_settings(self) -> List[object]:
         s = sdk
-        regen = lambda b, w: self._regenerate_secret()
-        start = lambda b, w: self._action_start()
-        stop = lambda b, w: self._action_stop()
-        restart = lambda b, w: self._action_restart()
-        open_link = lambda b, w: self._action_open_link()
-        copy_link = lambda b, w: self._action_copy_link()
-        show_logs = lambda b, w: self._action_logs()
-        show_status = lambda b, w: self._action_status()
-        dump = lambda b, w: self._action_dump()
-        default_secret = config_bridge.ensure_secret(self)
+
+        def on_change(key):
+            return lambda value: self.on_settings_change(key, value)
+
+        def switch(key, text, **kwargs):
+            return s.Switch(key=key, text=text,
+                            default=config_bridge._as_bool(config_bridge.setting(self, key)),
+                            on_change=on_change(key), **kwargs)
+
+        def text_input(key, text, **kwargs):
+            value = config_bridge.ensure_secret(self) if key == 'secret' else config_bridge.setting(self, key)
+            return s.Input(key=key, text=text, default=str(value), on_change=on_change(key), **kwargs)
 
         return [
             s.Header(text='tg_ws_bridge - WebSocket MTProto bridge'),
-            s.Switch(key='enabled', text='Enabled',
-                     subtext='Run the local proxy on app start',
-                     default=config_bridge.setting(self, 'enabled')),
-            s.Input(key='listen_host', text='Listen host',
-                    default=config_bridge.setting(self, 'listen_host')),
-            s.Input(key='listen_port', text='Listen port',
-                    default=config_bridge.setting(self, 'listen_port')),
-            s.Input(key='secret', text='Secret (32 hex)',
-                    subtext='MTProxy secret; keep it private',
-                    default=default_secret),
+            switch('enabled', 'Enabled', subtext='Run the local proxy on app start'),
+            text_input('listen_host', 'Listen host'),
+            text_input('listen_port', 'Listen port'),
+            text_input('secret', 'Secret (32 hex)', subtext='MTProxy secret; keep it private'),
             s.Text(text='Generate a new secret',
                    subtext='Invalidates the current tg://proxy link',
-                   on_click=regen),
+                   on_click=self._regenerate_secret),
             s.Text(text='Start / Stop / Restart',
                    subtext='Control the bridge without reloading the plugin',
                    on_click=self._action_controls),
             s.Divider(),
 
             s.Header(text='Transport'),
-            s.Input(key='pool_size', text='WS pool size per DC',
-                    default=config_bridge.setting(self, 'pool_size')),
-            s.Input(key='buf_kb', text='Socket buffer (KiB)',
-                    default=config_bridge.setting(self, 'buf_kb')),
-            s.Input(key='dc_ips', text='DC redirects (DC:IP, ...)',
-                    default=config_bridge.setting(self, 'dc_ips')),
-            s.Input(key='fake_tls_domain', text='Fake TLS domain (optional)',
-                    subtext='Enables ee-secret masking',
-                    default=config_bridge.setting(self, 'fake_tls_domain')),
-            s.Switch(key='force_test_dc', text='Force test DC',
-                     default=config_bridge.setting(self, 'force_test_dc')),
-            s.Switch(key='proxy_protocol', text='Accept PROXY protocol v1',
-                     default=config_bridge.setting(self, 'proxy_protocol')),
+            text_input('pool_size', 'WS pool size per DC'),
+            text_input('buf_kb', 'Socket buffer (KiB)'),
+            text_input('dc_ips', 'DC redirects (DC:IP, ...)'),
+            text_input('fake_tls_domain', 'Fake TLS domain (optional)', subtext='Enables ee-secret masking'),
+            switch('force_test_dc', 'Force test DC'),
+            switch('proxy_protocol', 'Accept PROXY protocol v1'),
             s.Divider(),
 
             s.Header(text='Fallbacks'),
-            s.Switch(key='fallback_cfproxy', text='Cloudflare proxy fallback',
-                     default=config_bridge.setting(self, 'fallback_cfproxy')),
-            s.Input(key='cfproxy_domains', text='CF proxy domains (CSV)',
-                    default=config_bridge.setting(self, 'cfproxy_domains')),
-            s.Input(key='cfproxy_worker_domains', text='CF Worker domains (CSV)',
-                    default=config_bridge.setting(self, 'cfproxy_worker_domains')),
-            s.Switch(key='h2_enabled', text='HTTP/2 media (CF)',
-                     default=config_bridge.setting(self, 'h2_enabled')),
-            s.Switch(key='disable_secure', text='Use port 80 (no TLS)',
-                     default=config_bridge.setting(self, 'disable_secure')),
-            s.Switch(key='offline', text='Offline mode',
-                     subtext='Use bundled CF domains, no GitHub refresh',
-                     default=config_bridge.setting(self, 'offline')),
+            switch('fallback_cfproxy', 'Cloudflare proxy fallback'),
+            text_input('cfproxy_domains', 'CF proxy domains (CSV)'),
+            text_input('cfproxy_worker_domains', 'CF Worker domains (CSV)'),
+            switch('h2_enabled', 'HTTP/2 media (CF)'),
+            switch('disable_secure', 'Use port 80 (no TLS)'),
+            switch('offline', 'Offline mode', subtext='Use bundled CF domains, no GitHub refresh'),
             s.Divider(),
 
             s.Header(text='Connection'),
-            s.Switch(key='auto_apply_proxy', text='Apply proxy automatically',
-                     default=config_bridge.setting(self, 'auto_apply_proxy')),
-            s.Switch(key='restore_proxy_on_unload',
-                     text='Restore previous proxy on unload',
-                     default=config_bridge.setting(self, 'restore_proxy_on_unload')),
+            switch('auto_apply_proxy', 'Apply proxy automatically'),
+            switch('restore_proxy_on_unload', 'Restore previous proxy on unload'),
             s.Text(text='Open tg://proxy',
-                   subtext='Fallback when reflection cannot set the proxy',
-                   on_click=open_link),
-            s.Text(text='Copy tg://proxy link', on_click=copy_link),
+                   subtext='Open the client proxy confirmation dialog',
+                   on_click=self._action_open_link),
+            s.Text(text='Copy tg://proxy link', on_click=self._action_copy_link),
             s.Divider(),
 
             s.Header(text='Debug (no adb)'),
             s.Selector(key='log_level', text='Log level',
-                       items=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
-                       default=config_bridge.setting(self, 'log_level')),
-            s.Input(key='log_buffer', text='Log buffer size',
-                    default=config_bridge.setting(self, 'log_buffer')),
-            s.Switch(key='status_autorefresh', text='Auto-refresh status',
-                     default=config_bridge.setting(self, 'status_autorefresh', False)),
-            s.Text(text='Logs', on_click=show_logs),
-            s.Text(text='Status and statistics', on_click=show_status),
-            s.Text(text='Dump proxy configuration', on_click=dump),
+                       items=list(config_bridge.LOG_LEVELS),
+                       default=config_bridge.log_level_index(config_bridge.setting(self, 'log_level')),
+                       on_change=on_change('log_level')),
+            text_input('log_buffer', 'Log buffer size'),
+            switch('status_autorefresh', 'Auto-refresh status'),
+            s.Text(text='Logs', on_click=self._action_logs),
+            s.Text(text='Status and statistics', on_click=self._action_status),
+            s.Text(text='Dump proxy configuration', on_click=self._action_dump),
         ]
 
     # ------------------------------------------------------------------
     # Setting actions
     # ------------------------------------------------------------------
 
-    def _regenerate_secret(self):
-        value = config_bridge.new_secret()
-        try:
-            self.set_setting('secret', value)
-        except Exception:
-            pass
-        self._restart_async()
-        debug_ui.notify('New secret generated', 'success')
+    def _regenerate_secret(self, _view):
+        def regenerate():
+            self.set_setting('secret', config_bridge.new_secret(), reload_settings=True)
+            if not self.runtime.is_running() or self._restart_bridge():
+                debug_ui.notify('New secret generated', 'success')
+
+        self._submit(regenerate)
 
     def _action_start(self):
-        if not self.runtime.is_running():
-            cfg, errors = config_bridge.apply_config(self)
-            self.runtime.start()
-            if config_bridge.setting(self, 'auto_apply_proxy'):
-                self._apply_proxy_async(cfg)
-        debug_ui.notify('Bridge started' if self.runtime.is_running()
-                        else 'Bridge failed to start',
-                        'success' if self.runtime.is_running() else 'error')
+        self._paused = False
+        if self._start_bridge():
+            debug_ui.notify('Bridge started', 'success')
 
     def _action_stop(self):
-        self.runtime.stop()
-        debug_ui.notify('Bridge stopped', 'info')
+        self._paused = True
+        if self._stop_bridge():
+            debug_ui.notify('Bridge stopped', 'info')
+        else:
+            debug_ui.notify('Bridge is still stopping', 'error')
 
     def _action_restart(self):
-        self._restart_async()
-        debug_ui.notify('Bridge restarting...', 'info')
+        self._paused = False
+        if self._restart_bridge():
+            debug_ui.notify('Bridge restarted', 'success')
 
-    def _action_controls(self):
+    def _action_controls(self, _view):
         def _show():
-            builder = sdk.AlertDialogBuilder(sdk.get_last_fragment()
-                                              and sdk.get_last_fragment().getParentActivity())
+            builder = sdk.AlertDialogBuilder(sdk.get_activity())
             builder.set_title('Bridge control')
+            actions = (self._action_start, self._action_stop, self._action_restart)
             builder.set_items(
                 ['Start', 'Stop', 'Restart'],
-                lambda b, i: (self._action_start(), self._action_stop(),
-                              self._action_restart())[i] if i < 3 else None)
+                lambda b, i: self._submit(actions[i]) if 0 <= i < len(actions) else None)
             builder.set_negative_button('Close', lambda b, w: b.dismiss())
             builder.show()
         sdk.run_on_ui_thread(_show)
 
-    def _action_open_link(self):
-        cfg, _ = config_bridge.apply_config(self)
-        self.controller.open_link(config_bridge.build_deeplink(cfg))
+    def _link(self):
+        with self._lock:
+            if self.runtime.is_running():
+                return config_bridge.build_deeplink()
+            cfg, _ = config_bridge.read_config(self)
+            return config_bridge.build_deeplink(cfg)
 
-    def _action_copy_link(self):
-        cfg, _ = config_bridge.apply_config(self)
-        link = config_bridge.build_deeplink(cfg)
-        sdk.copy_to_clipboard(link)
-        debug_ui.notify('Link copied', 'success')
+    def _action_open_link(self, _view):
+        self.controller.open_link(self._link())
 
-    def _action_logs(self):
+    def _action_copy_link(self, _view):
+        if not sdk.copy_to_clipboard(self._link()):
+            debug_ui.notify('Could not copy the proxy link', 'error')
+
+    def _action_logs(self, _view):
         if self.bus is not None:
             debug_ui.show_logs(
                 self, self.bus,
                 limit=config_bridge._as_int(
                     config_bridge.setting(self, 'log_buffer'), 500),
-                level=str(config_bridge.setting(self, 'log_level') or 'INFO'))
+                level=self._log_level())
 
-    def _action_status(self):
+    def _action_status(self, _view):
         debug_ui.show_status(self, self.runtime, self.controller,
-                             refresh=lambda: config_bridge.apply_config(self))
+                             is_active=lambda: self._loaded)
 
-    def _action_dump(self):
+    def _action_dump(self, _view):
         text = self.controller.dump()
         def _show():
-            builder = sdk.AlertDialogBuilder(
-                sdk.get_last_fragment() and sdk.get_last_fragment().getParentActivity())
+            builder = sdk.AlertDialogBuilder(sdk.get_activity())
             builder.set_title('Proxy configuration dump')
             builder.set_message(text[:6000])
             builder.set_negative_button('Close', lambda b, w: b.dismiss())
