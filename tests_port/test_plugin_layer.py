@@ -274,7 +274,7 @@ class SdkCompatibilityTest(unittest.TestCase):
         self.assertIsInstance(entries['listen_port'].default, str)
         entries['log_level'].on_change(0)
         plugin.on_settings_change.assert_called_once_with('log_level', 0)
-        next(row for row in rows if getattr(row, 'text', '') == 'Open tg://proxy').on_click(object())
+        next(row for row in rows if getattr(row, 'text', '') == 'Открыть tg://proxy').on_click(object())
         self.assertTrue(plugin.controller.open_link.call_args.args[0].startswith('tg://proxy?'))
 
     def test_queue_uses_sdk_default_queue(self):

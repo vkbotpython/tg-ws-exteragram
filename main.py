@@ -52,7 +52,7 @@ class TgWsBridgePlugin(BasePlugin):
                 self._start_bridge()
         except Exception as exc:
             log.exception('on_plugin_load failed: %s', exc)
-            debug_ui.notify('tg_ws_bridge load error', 'error')
+            debug_ui.notify('Ошибка загрузки tg_ws_bridge', 'error')
 
     def on_plugin_unload(self) -> None:
         with self._lock:
@@ -151,7 +151,7 @@ class TgWsBridgePlugin(BasePlugin):
         if not self.runtime.start():
             self.controller.restore()
             log.error('Bridge failed to start: %s', self.runtime.last_error())
-            debug_ui.notify('Bridge failed to start', 'error')
+            debug_ui.notify('Не удалось запустить мост', 'error')
             return False
         log.info('Bridge started: %s', config_bridge.describe(cfg))
         if apply_proxy and config_bridge._as_bool(config_bridge.setting(self, 'auto_apply_proxy')):
@@ -168,7 +168,7 @@ class TgWsBridgePlugin(BasePlugin):
         pending, _ = config_bridge.read_config(self)
         endpoint_changed = not self.runtime.is_running() or config_bridge.build_deeplink(pending) != current
         if not self.runtime.stop():
-            debug_ui.notify('Previous bridge is still stopping', 'error')
+            debug_ui.notify('Предыдущий экземпляр моста ещё останавливается', 'error')
             return False
         return self._start_bridge(apply_proxy=endpoint_changed)
 
@@ -192,56 +192,56 @@ class TgWsBridgePlugin(BasePlugin):
             return s.Input(key=key, text=text, default=str(value), on_change=on_change(key), **kwargs)
 
         return [
-            s.Header(text='tg_ws_bridge - WebSocket MTProto bridge'),
-            switch('enabled', 'Enabled', subtext='Run the local proxy on app start'),
-            text_input('listen_host', 'Listen host'),
-            text_input('listen_port', 'Listen port'),
-            text_input('secret', 'Secret (32 hex)', subtext='MTProxy secret; keep it private'),
-            s.Text(text='Generate a new secret',
-                   subtext='Invalidates the current tg://proxy link',
+            s.Header(text='tg_ws_bridge — мост MTProto через WebSocket'),
+            switch('enabled', 'Включено', subtext='Запускать локальный прокси при запуске приложения'),
+            text_input('listen_host', 'Адрес прослушивания'),
+            text_input('listen_port', 'Порт прослушивания'),
+            text_input('secret', 'Секрет (32 шестнадцатеричных символа)', subtext='Секрет MTProxy; не передавайте его другим'),
+            s.Text(text='Создать новый секрет',
+                   subtext='Текущая ссылка tg://proxy станет недействительной',
                    on_click=self._regenerate_secret),
-            s.Text(text='Start / Stop / Restart',
-                   subtext='Control the bridge without reloading the plugin',
+            s.Text(text='Запуск / Остановка / Перезапуск',
+                   subtext='Управление мостом без перезагрузки плагина',
                    on_click=self._action_controls),
             s.Divider(),
 
-            s.Header(text='Transport'),
-            text_input('pool_size', 'WS pool size per DC'),
-            text_input('buf_kb', 'Socket buffer (KiB)'),
-            text_input('dc_ips', 'DC redirects (DC:IP, ...)'),
-            text_input('fake_tls_domain', 'Fake TLS domain (optional)', subtext='Enables ee-secret masking'),
-            switch('force_test_dc', 'Force test DC'),
-            switch('proxy_protocol', 'Accept PROXY protocol v1'),
+            s.Header(text='Транспорт'),
+            text_input('pool_size', 'Размер пула WS для каждого дата-центра'),
+            text_input('buf_kb', 'Буфер сокета (КиБ)'),
+            text_input('dc_ips', 'Перенаправления дата-центров (DC:IP, ...)'),
+            text_input('fake_tls_domain', 'Домен Fake TLS (необязательно)', subtext='Включает маскировку с секретом ee'),
+            switch('force_test_dc', 'Принудительно использовать тестовые дата-центры'),
+            switch('proxy_protocol', 'Принимать протокол PROXY v1'),
             s.Divider(),
 
-            s.Header(text='Fallbacks'),
-            switch('fallback_cfproxy', 'Cloudflare proxy fallback'),
-            text_input('cfproxy_domains', 'CF proxy domains (CSV)'),
-            text_input('cfproxy_worker_domains', 'CF Worker domains (CSV)'),
-            switch('h2_enabled', 'HTTP/2 media (CF)'),
-            switch('disable_secure', 'Use port 80 (no TLS)'),
-            switch('offline', 'Offline mode', subtext='Use bundled CF domains, no GitHub refresh'),
+            s.Header(text='Резервные подключения'),
+            switch('fallback_cfproxy', 'Резервное подключение через прокси Cloudflare'),
+            text_input('cfproxy_domains', 'Домены прокси Cloudflare (через запятую)'),
+            text_input('cfproxy_worker_domains', 'Домены Cloudflare Worker (через запятую)'),
+            switch('h2_enabled', 'HTTP/2 для медиа через Cloudflare'),
+            switch('disable_secure', 'Использовать порт 80 (без TLS)'),
+            switch('offline', 'Автономный режим', subtext='Использовать встроенные домены Cloudflare без обновления с GitHub'),
             s.Divider(),
 
-            s.Header(text='Connection'),
-            switch('auto_apply_proxy', 'Apply proxy automatically'),
-            switch('restore_proxy_on_unload', 'Restore previous proxy on unload'),
-            s.Text(text='Open tg://proxy',
-                   subtext='Open the client proxy confirmation dialog',
+            s.Header(text='Подключение'),
+            switch('auto_apply_proxy', 'Применять прокси автоматически'),
+            switch('restore_proxy_on_unload', 'Восстанавливать предыдущий прокси при выгрузке'),
+            s.Text(text='Открыть tg://proxy',
+                   subtext='Открыть диалог подтверждения прокси в клиенте',
                    on_click=self._action_open_link),
-            s.Text(text='Copy tg://proxy link', on_click=self._action_copy_link),
+            s.Text(text='Копировать ссылку tg://proxy', on_click=self._action_copy_link),
             s.Divider(),
 
-            s.Header(text='Debug (no adb)'),
-            s.Selector(key='log_level', text='Log level',
-                       items=list(config_bridge.LOG_LEVELS),
+            s.Header(text='Отладка (без adb)'),
+            s.Selector(key='log_level', text='Уровень журнала',
+                       items=['Отладка', 'Информация', 'Предупреждения', 'Ошибки'],
                        default=config_bridge.log_level_index(config_bridge.setting(self, 'log_level')),
                        on_change=on_change('log_level')),
-            text_input('log_buffer', 'Log buffer size'),
-            switch('status_autorefresh', 'Auto-refresh status'),
-            s.Text(text='Logs', on_click=self._action_logs),
-            s.Text(text='Status and statistics', on_click=self._action_status),
-            s.Text(text='Dump proxy configuration', on_click=self._action_dump),
+            text_input('log_buffer', 'Размер буфера журнала'),
+            switch('status_autorefresh', 'Автоматически обновлять состояние'),
+            s.Text(text='Журнал', on_click=self._action_logs),
+            s.Text(text='Состояние и статистика', on_click=self._action_status),
+            s.Text(text='Конфигурация прокси', on_click=self._action_dump),
         ]
 
     # ------------------------------------------------------------------
@@ -252,36 +252,36 @@ class TgWsBridgePlugin(BasePlugin):
         def regenerate():
             self.set_setting('secret', config_bridge.new_secret(), reload_settings=True)
             if not self.runtime.is_running() or self._restart_bridge():
-                debug_ui.notify('New secret generated', 'success')
+                debug_ui.notify('Новый секрет создан', 'success')
 
         self._submit(regenerate)
 
     def _action_start(self):
         self._paused = False
         if self._start_bridge():
-            debug_ui.notify('Bridge started', 'success')
+            debug_ui.notify('Мост запущен', 'success')
 
     def _action_stop(self):
         self._paused = True
         if self._stop_bridge():
-            debug_ui.notify('Bridge stopped', 'info')
+            debug_ui.notify('Мост остановлен', 'info')
         else:
-            debug_ui.notify('Bridge is still stopping', 'error')
+            debug_ui.notify('Мост ещё останавливается', 'error')
 
     def _action_restart(self):
         self._paused = False
         if self._restart_bridge():
-            debug_ui.notify('Bridge restarted', 'success')
+            debug_ui.notify('Мост перезапущен', 'success')
 
     def _action_controls(self, _view):
         def _show():
             builder = sdk.AlertDialogBuilder(sdk.get_activity())
-            builder.set_title('Bridge control')
+            builder.set_title('Управление мостом')
             actions = (self._action_start, self._action_stop, self._action_restart)
             builder.set_items(
-                ['Start', 'Stop', 'Restart'],
+                ['Запустить', 'Остановить', 'Перезапустить'],
                 lambda b, i: self._submit(actions[i]) if 0 <= i < len(actions) else None)
-            builder.set_negative_button('Close', lambda b, w: b.dismiss())
+            builder.set_negative_button('Закрыть', lambda b, w: b.dismiss())
             builder.show()
         sdk.run_on_ui_thread(_show)
 
@@ -297,7 +297,7 @@ class TgWsBridgePlugin(BasePlugin):
 
     def _action_copy_link(self, _view):
         if not sdk.copy_to_clipboard(self._link()):
-            debug_ui.notify('Could not copy the proxy link', 'error')
+            debug_ui.notify('Не удалось скопировать ссылку прокси', 'error')
 
     def _action_logs(self, _view):
         if self.bus is not None:
@@ -315,8 +315,8 @@ class TgWsBridgePlugin(BasePlugin):
         text = self.controller.dump()
         def _show():
             builder = sdk.AlertDialogBuilder(sdk.get_activity())
-            builder.set_title('Proxy configuration dump')
+            builder.set_title('Конфигурация прокси')
             builder.set_message(text[:6000])
-            builder.set_negative_button('Close', lambda b, w: b.dismiss())
+            builder.set_negative_button('Закрыть', lambda b, w: b.dismiss())
             builder.show()
         sdk.run_on_ui_thread(_show)

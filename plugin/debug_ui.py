@@ -91,8 +91,8 @@ def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
     """Show the ring buffer with refresh / copy / clear / level controls."""
     def _render():
         minimum = getattr(logging, level.upper(), logging.INFO)
-        body = bus.text(limit=limit, min_level=minimum) or '(no log records)'
-        builder, _ = _builder('Bridge logs (%s, last %d)' % (level, limit), body)
+        body = bus.text(limit=limit, min_level=minimum) or '(журнал пуст)'
+        builder, _ = _builder('Журнал моста (%s, последние %d записей)' % (level, limit), body)
 
         def _refresh(b, _w):
             try:
@@ -107,7 +107,7 @@ def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
                 b.dismiss()
             except Exception:
                 pass
-            notify('Logs copied to clipboard', 'success')
+            notify('Журнал скопирован в буфер обмена', 'success')
 
         def _clear(b, _w):
             bus.clear()
@@ -130,10 +130,10 @@ def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
             bus.set_level(next_level)
             sdk.run_on_ui_thread(lambda: show_logs(plugin, bus, limit, next_level))
 
-        builder.set_positive_button('Refresh', _refresh)
-        builder.set_negative_button('Close', lambda b, _w: b.dismiss())
-        builder.set_neutral_button('Copy', _copy) if hasattr(builder, 'set_neutral_button') else None
-        builder.set_items(['Clear logs', 'Toggle DEBUG/INFO'],
+        builder.set_positive_button('Обновить', _refresh)
+        builder.set_negative_button('Закрыть', lambda b, _w: b.dismiss())
+        builder.set_neutral_button('Копировать', _copy) if hasattr(builder, 'set_neutral_button') else None
+        builder.set_items(['Очистить журнал', 'Переключить отладку / информацию'],
                           lambda b, i: (_clear(b, i) if i == 0 else _toggle(b, i)))
         builder.set_cancelable(True)
         builder.show()
@@ -143,42 +143,43 @@ def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
 
 def status_text(status: dict) -> str:
     def hb(n):
-        for unit in ('B', 'KB', 'MB', 'GB'):
+        for unit in ('Б', 'КиБ', 'МиБ', 'ГиБ'):
             if abs(n) < 1024:
                 return '%.1f%s' % (n, unit)
             n /= 1024
-        return '%.1fTB' % n
+        return '%.1fТиБ' % n
 
     pool_total = status['pool_hits'] + status['pool_misses']
     cf_total = status['cf_pool_hits'] + status['cf_pool_misses']
     return '\n'.join([
-        'Engine:        %s' % ('RUNNING' if status['running'] else 'STOPPED'),
-        'Uptime:        %.1fs' % status['uptime'],
+        'Состояние:      %s' % ('ЗАПУЩЕН' if status['running'] else 'ОСТАНОВЛЕН'),
+        'Время работы:   %.1f с' % status['uptime'],
         '',
-        'Connections:   total=%d active=%d' % (
+        'Соединения:     всего=%d активных=%d' % (
             status['connections_total'], status['connections_active']),
-        'Routes:        ws=%d h2=%d tcp_fb=%d cf=%d front=%d masked=%d' % (
+        'Маршруты:       WS=%d HTTP/2=%d резервный TCP=%d Cloudflare=%d фронтинг=%d маскировка=%d' % (
             status['connections_ws'], status['connections_h2'],
             status['connections_tcp_fallback'], status['connections_cfproxy'],
             status['connections_fronting'], status['connections_masked']),
-        'Bad handshakes:%d   WS errors: %d' % (
+        'Ошибки рукопожатия: %d   Ошибки WS: %d' % (
             status['connections_bad'], status['ws_errors']),
-        'Traffic:       up=%s down=%s' % (
+        'Трафик:         отправлено=%s получено=%s' % (
             hb(status['bytes_up']), hb(status['bytes_down'])),
-        'WS pool hits:  %s' % (
-            '%d/%d' % (status['pool_hits'], pool_total) if pool_total else 'n/a'),
-        'CF pool hits:  %s' % (
-            '%d/%d' % (status['cf_pool_hits'], cf_total) if cf_total else 'n/a'),
+        'Попадания в пул WS: %s' % (
+            '%d/%d' % (status['pool_hits'], pool_total) if pool_total else 'нет данных'),
+        'Попадания в пул Cloudflare: %s' % (
+            '%d/%d' % (status['cf_pool_hits'], cf_total) if cf_total else 'нет данных'),
         '',
-        'Last error:    %s' % status['last_error'],
+        'Последняя ошибка: %s' % status['last_error'],
         '',
+        'Техническая сводка:',
         status['summary'],
     ])
 
 
 def show_status(plugin, runtime, controller=None, *, is_active=lambda: True) -> None:
     def _render():
-        builder, display = _builder('Bridge status & statistics', status_text(runtime.status()))
+        builder, display = _builder('Состояние и статистика моста', status_text(runtime.status()))
 
         def tick():
             dialog = builder.get_dialog()
@@ -200,26 +201,26 @@ def show_status(plugin, runtime, controller=None, *, is_active=lambda: True) -> 
                 b.dismiss()
             except Exception:
                 pass
-            notify('Status copied to clipboard', 'success')
+            notify('Состояние скопировано в буфер обмена', 'success')
 
         def _dump(b, _w):
-            text = controller.dump() if controller is not None else 'no controller'
+            text = controller.dump() if controller is not None else 'Контроллер прокси недоступен'
             try:
                 b.dismiss()
             except Exception:
                 pass
             def _show_dump():
-                dump_builder, _ = _builder('Proxy configuration dump', text)
-                dump_builder.set_negative_button('Close',
+                dump_builder, _ = _builder('Конфигурация прокси', text)
+                dump_builder.set_negative_button('Закрыть',
                                                  lambda bb, _w: bb.dismiss())
                 dump_builder.show()
             sdk.run_on_ui_thread(_show_dump)
 
-        builder.set_positive_button('Refresh', _refresh)
-        builder.set_negative_button('Close', lambda b, _w: b.dismiss())
+        builder.set_positive_button('Обновить', _refresh)
+        builder.set_negative_button('Закрыть', lambda b, _w: b.dismiss())
         if hasattr(builder, 'set_neutral_button'):
-            builder.set_neutral_button('Copy', _copy)
-        builder.set_items(['Dump proxy config'], lambda b, i: _dump(b, i))
+            builder.set_neutral_button('Копировать', _copy)
+        builder.set_items(['Конфигурация прокси'], lambda b, i: _dump(b, i))
         builder.set_cancelable(True)
         builder.show()
         if display is not None and hasattr(builder, 'get_dialog') and setting(plugin, 'status_autorefresh'):

@@ -33,10 +33,10 @@ WHEELS_DIR = 'wheels'
 
 META = {
     'id': 'tg_ws_bridge',
-    'name': 'tg_ws_bridge - MTProto WS Bridge',
+    'name': 'tg_ws_bridge — мост MTProto через WebSocket',
     'description': (
-        'Local MTProto WebSocket bridge for exteraGram. Port of Flowseal '
-        'tg-ws-proxy (MIT) with in-plugin logs and status UI.'
+        'Локальный мост MTProto через WebSocket для exteraGram. Порт '
+        'tg-ws-proxy от Flowseal (MIT) с журналом и статистикой в настройках плагина.'
     ),
     'author': '@avencores',
     'version': '1.1.0',

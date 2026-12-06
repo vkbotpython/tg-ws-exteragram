@@ -89,9 +89,9 @@ class ProxyController:
 
     def dump(self) -> str:
         return '\n'.join((
-            'Native proxy managed by this plugin: %s' % (self._active is not None),
-            'Last method: %s' % (self._last_method or '-'),
-            'Last error: %s' % (self._last_error or '-'),
+            'Плагин управляет прокси клиента: %s' % ('да' if self._active is not None else 'нет'),
+            'Последний способ подключения: %s' % (self._last_method or '-'),
+            'Последняя ошибка: %s' % (self._last_error or '-'),
         ))
 
     def apply(self, config) -> bool:

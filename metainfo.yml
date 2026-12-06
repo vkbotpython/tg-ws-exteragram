@@ -1,10 +1,10 @@
 id: tg_ws_bridge
-name: "tg_ws_bridge - MTProto WS Bridge"
+name: "tg_ws_bridge — мост MTProto через WebSocket"
 description: >-
-  Local MTProto WebSocket bridge for exteraGram. Accepts obfuscated Telegram
-  sessions on 127.0.0.1:1443 and relays them over WebSocket/TLS to DC servers
-  with Cloudflare proxy / Worker / HTTP2 / TCP fallbacks. Port of Flowseal's
-  tg-ws-proxy (MIT).
+  Локальный мост MTProto через WebSocket для exteraGram. Принимает обфусцированные
+  сессии Telegram на 127.0.0.1:1443 и передаёт их через WebSocket/TLS на серверы
+  дата-центров с резервными подключениями через прокси Cloudflare / Worker / HTTP/2 / TCP.
+  Порт tg-ws-proxy от Flowseal (MIT).
 author: "@avencores"
 version: "1.1.0"
 icon: "exteraPlugins/1"
