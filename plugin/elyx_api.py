@@ -361,15 +361,49 @@ def set_private_field(obj, name, value):
 
 
 # ---------------------------------------------------------------------------
-# Strings
+# Client language
 # ---------------------------------------------------------------------------
 
-def t(key: str, default: str = '') -> str:
+def client_language_codes() -> tuple[str, ...]:
+    """Read Telegram's selected language before falling back to Android.
+
+    Probe on demand: LocaleController can change while the plugin is loaded.
+    An unsupported client language must not silently select the system language.
+    """
     try:
-        from elyx import strings  # type: ignore
-        value = strings.get(key)
-        if value:
-            return str(value)
+        cls = find_class('org.telegram.messenger.LocaleController')
+        controller = cls.getInstance() if cls is not None else None
+        if controller is not None:
+            try:
+                info = controller.getCurrentLocaleInfo()
+            except Exception:
+                info = get_private_field(controller, 'currentLocaleInfo')
+            codes = []
+            for field in ('langCode', 'baseLangCode'):
+                try:
+                    value = get_private_field(info, field)
+                    if value:
+                        codes.append(str(value))
+                except Exception:
+                    pass
+            if codes:
+                return tuple(codes)
+            current = get_private_field(controller, 'currentLocale')
+            if current is not None:
+                return (str(current.toLanguageTag()),)
     except Exception:
         pass
-    return default or key
+    try:
+        cls = find_class('java.util.Locale')
+        if cls is not None:
+            return (str(cls.getDefault().toLanguageTag()),)
+    except Exception:
+        pass
+    return ('en',)
+
+
+def t(key: str, default: str = '', **values) -> str:
+    """Compatibility entry point; all formats use the same JSON catalogs."""
+    from .i18n import t as translate
+    value = translate(key, **values)
+    return default if value == key and default else value

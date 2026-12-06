@@ -16,6 +16,7 @@ from plugin import config_bridge, crypto_backend, debug_ui
 from plugin.logbus import get_bus, reset_bus
 from plugin.runtime import get_runtime, release_runtime
 from plugin.telegram_proxy import ProxyController
+from plugin.i18n import get_translator, t
 
 BasePlugin = sdk.BasePlugin
 log = logging.getLogger('tg-ws-bridge.plugin')
@@ -52,7 +53,7 @@ class TgWsBridgePlugin(BasePlugin):
                 self._start_bridge()
         except Exception as exc:
             log.exception('on_plugin_load failed: %s', exc)
-            debug_ui.notify('Ошибка загрузки tg_ws_bridge', 'error')
+            debug_ui.notify(t('load_error'), 'error')
 
     def on_plugin_unload(self) -> None:
         with self._lock:
@@ -151,7 +152,7 @@ class TgWsBridgePlugin(BasePlugin):
         if not self.runtime.start():
             self.controller.restore()
             log.error('Bridge failed to start: %s', self.runtime.last_error())
-            debug_ui.notify('Не удалось запустить мост', 'error')
+            debug_ui.notify(t('start_failed'), 'error')
             return False
         log.info('Bridge started: %s', config_bridge.describe(cfg))
         if apply_proxy and config_bridge._as_bool(config_bridge.setting(self, 'auto_apply_proxy')):
@@ -168,7 +169,7 @@ class TgWsBridgePlugin(BasePlugin):
         pending, _ = config_bridge.read_config(self)
         endpoint_changed = not self.runtime.is_running() or config_bridge.build_deeplink(pending) != current
         if not self.runtime.stop():
-            debug_ui.notify('Предыдущий экземпляр моста ещё останавливается', 'error')
+            debug_ui.notify(t('previous_stopping'), 'error')
             return False
         return self._start_bridge(apply_proxy=endpoint_changed)
 
@@ -178,6 +179,7 @@ class TgWsBridgePlugin(BasePlugin):
 
     def create_settings(self) -> List[object]:
         s = sdk
+        t = get_translator().t
 
         def on_change(key):
             return lambda value: self.on_settings_change(key, value)
@@ -192,56 +194,56 @@ class TgWsBridgePlugin(BasePlugin):
             return s.Input(key=key, text=text, default=str(value), on_change=on_change(key), **kwargs)
 
         return [
-            s.Header(text='tg_ws_bridge — мост MTProto через WebSocket'),
-            switch('enabled', 'Включено', subtext='Запускать локальный прокси при запуске приложения'),
-            text_input('listen_host', 'Адрес прослушивания'),
-            text_input('listen_port', 'Порт прослушивания'),
-            text_input('secret', 'Секрет (32 шестнадцатеричных символа)', subtext='Секрет MTProxy; не передавайте его другим'),
-            s.Text(text='Создать новый секрет',
-                   subtext='Текущая ссылка tg://proxy станет недействительной',
+            s.Header(text=t('plugin_name')),
+            switch('enabled', t('enabled'), subtext=t('enabled_hint')),
+            text_input('listen_host', t('listen_host')),
+            text_input('listen_port', t('listen_port')),
+            text_input('secret', t('secret'), subtext=t('secret_hint')),
+            s.Text(text=t('generate_secret'),
+                   subtext=t('generate_secret_hint'),
                    on_click=self._regenerate_secret),
-            s.Text(text='Запуск / Остановка / Перезапуск',
-                   subtext='Управление мостом без перезагрузки плагина',
+            s.Text(text=t('controls'),
+                   subtext=t('controls_hint'),
                    on_click=self._action_controls),
             s.Divider(),
 
-            s.Header(text='Транспорт'),
-            text_input('pool_size', 'Размер пула WS для каждого дата-центра'),
-            text_input('buf_kb', 'Буфер сокета (КиБ)'),
-            text_input('dc_ips', 'Перенаправления дата-центров (DC:IP, ...)'),
-            text_input('fake_tls_domain', 'Домен Fake TLS (необязательно)', subtext='Включает маскировку с секретом ee'),
-            switch('force_test_dc', 'Принудительно использовать тестовые дата-центры'),
-            switch('proxy_protocol', 'Принимать протокол PROXY v1'),
+            s.Header(text=t('section_transport')),
+            text_input('pool_size', t('pool_size')),
+            text_input('buf_kb', t('buf_kb')),
+            text_input('dc_ips', t('dc_ips')),
+            text_input('fake_tls_domain', t('fake_tls_domain'), subtext=t('fake_tls_hint')),
+            switch('force_test_dc', t('force_test_dc')),
+            switch('proxy_protocol', t('proxy_protocol')),
             s.Divider(),
 
-            s.Header(text='Резервные подключения'),
-            switch('fallback_cfproxy', 'Резервное подключение через прокси Cloudflare'),
-            text_input('cfproxy_domains', 'Домены прокси Cloudflare (через запятую)'),
-            text_input('cfproxy_worker_domains', 'Домены Cloudflare Worker (через запятую)'),
-            switch('h2_enabled', 'HTTP/2 для медиа через Cloudflare'),
-            switch('disable_secure', 'Использовать порт 80 (без TLS)'),
-            switch('offline', 'Автономный режим', subtext='Использовать встроенные домены Cloudflare без обновления с GitHub'),
+            s.Header(text=t('section_fallbacks')),
+            switch('fallback_cfproxy', t('fallback_cfproxy')),
+            text_input('cfproxy_domains', t('cfproxy_domains')),
+            text_input('cfproxy_worker_domains', t('cfproxy_worker_domains')),
+            switch('h2_enabled', t('h2_enabled')),
+            switch('disable_secure', t('disable_secure')),
+            switch('offline', t('offline'), subtext=t('offline_hint')),
             s.Divider(),
 
-            s.Header(text='Подключение'),
-            switch('auto_apply_proxy', 'Применять прокси автоматически'),
-            switch('restore_proxy_on_unload', 'Восстанавливать предыдущий прокси при выгрузке'),
-            s.Text(text='Открыть tg://proxy',
-                   subtext='Открыть диалог подтверждения прокси в клиенте',
+            s.Header(text=t('section_connection')),
+            switch('auto_apply_proxy', t('auto_apply_proxy')),
+            switch('restore_proxy_on_unload', t('restore_proxy_on_unload')),
+            s.Text(text=t('open_link'),
+                   subtext=t('open_link_hint'),
                    on_click=self._action_open_link),
-            s.Text(text='Копировать ссылку tg://proxy', on_click=self._action_copy_link),
+            s.Text(text=t('copy_link'), on_click=self._action_copy_link),
             s.Divider(),
 
-            s.Header(text='Отладка (без adb)'),
-            s.Selector(key='log_level', text='Уровень журнала',
-                       items=['Отладка', 'Информация', 'Предупреждения', 'Ошибки'],
+            s.Header(text=t('section_debug')),
+            s.Selector(key='log_level', text=t('log_level'),
+                       items=[t('level_' + level.lower()) for level in config_bridge.LOG_LEVELS],
                        default=config_bridge.log_level_index(config_bridge.setting(self, 'log_level')),
                        on_change=on_change('log_level')),
-            text_input('log_buffer', 'Размер буфера журнала'),
-            switch('status_autorefresh', 'Автоматически обновлять состояние'),
-            s.Text(text='Журнал', on_click=self._action_logs),
-            s.Text(text='Состояние и статистика', on_click=self._action_status),
-            s.Text(text='Конфигурация прокси', on_click=self._action_dump),
+            text_input('log_buffer', t('log_buffer')),
+            switch('status_autorefresh', t('status_autorefresh')),
+            s.Text(text=t('logs'), on_click=self._action_logs),
+            s.Text(text=t('status'), on_click=self._action_status),
+            s.Text(text=t('dump'), on_click=self._action_dump),
         ]
 
     # ------------------------------------------------------------------
@@ -252,36 +254,37 @@ class TgWsBridgePlugin(BasePlugin):
         def regenerate():
             self.set_setting('secret', config_bridge.new_secret(), reload_settings=True)
             if not self.runtime.is_running() or self._restart_bridge():
-                debug_ui.notify('Новый секрет создан', 'success')
+                debug_ui.notify(t('secret_generated'), 'success')
 
         self._submit(regenerate)
 
     def _action_start(self):
         self._paused = False
         if self._start_bridge():
-            debug_ui.notify('Мост запущен', 'success')
+            debug_ui.notify(t('bridge_started'), 'success')
 
     def _action_stop(self):
         self._paused = True
         if self._stop_bridge():
-            debug_ui.notify('Мост остановлен', 'info')
+            debug_ui.notify(t('bridge_stopped'), 'info')
         else:
-            debug_ui.notify('Мост ещё останавливается', 'error')
+            debug_ui.notify(t('bridge_stopping'), 'error')
 
     def _action_restart(self):
         self._paused = False
         if self._restart_bridge():
-            debug_ui.notify('Мост перезапущен', 'success')
+            debug_ui.notify(t('bridge_restarted'), 'success')
 
     def _action_controls(self, _view):
         def _show():
+            t = get_translator().t
             builder = sdk.AlertDialogBuilder(sdk.get_activity())
-            builder.set_title('Управление мостом')
+            builder.set_title(t('controls_title'))
             actions = (self._action_start, self._action_stop, self._action_restart)
             builder.set_items(
-                ['Запустить', 'Остановить', 'Перезапустить'],
+                [t('start'), t('stop'), t('restart')],
                 lambda b, i: self._submit(actions[i]) if 0 <= i < len(actions) else None)
-            builder.set_negative_button('Закрыть', lambda b, w: b.dismiss())
+            builder.set_negative_button(t('close'), lambda b, w: b.dismiss())
             builder.show()
         sdk.run_on_ui_thread(_show)
 
@@ -297,7 +300,7 @@ class TgWsBridgePlugin(BasePlugin):
 
     def _action_copy_link(self, _view):
         if not sdk.copy_to_clipboard(self._link()):
-            debug_ui.notify('Не удалось скопировать ссылку прокси', 'error')
+            debug_ui.notify(t('link_copy_failed'), 'error')
 
     def _action_logs(self, _view):
         if self.bus is not None:
@@ -312,11 +315,12 @@ class TgWsBridgePlugin(BasePlugin):
                              is_active=lambda: self._loaded)
 
     def _action_dump(self, _view):
-        text = self.controller.dump()
         def _show():
+            translator = get_translator()
+            t = translator.t
             builder = sdk.AlertDialogBuilder(sdk.get_activity())
-            builder.set_title('Конфигурация прокси')
-            builder.set_message(text[:6000])
-            builder.set_negative_button('Закрыть', lambda b, w: b.dismiss())
+            builder.set_title(t('dump'))
+            builder.set_message(self.controller.dump(language=translator.language)[:6000])
+            builder.set_negative_button(t('close'), lambda b, w: b.dismiss())
             builder.show()
         sdk.run_on_ui_thread(_show)

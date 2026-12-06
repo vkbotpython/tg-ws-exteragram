@@ -16,12 +16,21 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import sys
 import zipfile
 
+if __package__:
+    from .localization import sync_catalogs
+else:
+    from localization import sync_catalogs
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+with open(os.path.join(ROOT, 'locales', 'en.json'), encoding='utf-8') as _fh:
+    _english = json.load(_fh)
 
 INCLUDE_FILES = (
     'main.py', 'metainfo.yml', 'LICENSE', 'NOTICE.md',
@@ -33,11 +42,8 @@ WHEELS_DIR = 'wheels'
 
 META = {
     'id': 'tg_ws_bridge',
-    'name': 'tg_ws_bridge — мост MTProto через WebSocket',
-    'description': (
-        'Локальный мост MTProto через WebSocket для exteraGram. Порт '
-        'tg-ws-proxy от Flowseal (MIT) с журналом и статистикой в настройках плагина.'
-    ),
+    'name': _english['plugin_name'],
+    'description': _english['plugin_description'],
     'author': '@avencores',
     'version': '1.1.0',
     'icon': 'exteraPlugins/1',
@@ -108,6 +114,7 @@ def make_bundle_bytes() -> bytes:
 
 
 def render_plugin() -> str:
+    sync_catalogs(check=True)
     payload = make_bundle_bytes()
     digest = hashlib.sha256(payload).hexdigest()[:24]
     bundle = base64.b64encode(payload).decode('ascii')

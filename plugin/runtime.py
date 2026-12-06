@@ -33,6 +33,7 @@ class ProxyRuntime:
         self._started_at: Optional[float] = None
         self._stopped_at: Optional[float] = None
         self._last_error: Optional[str] = None
+        self._last_error_key: Optional[str] = None
 
     # -- state -------------------------------------------------------------
 
@@ -60,6 +61,9 @@ class ProxyRuntime:
             'connections_active': stats.connections_active,
             'connections_ws': stats.connections_ws,
             'connections_h2': stats.connections_h2,
+            'h2_tcp_connections': stats.h2_tcp_connections,
+            'h2_requests': stats.h2_requests,
+            'h2_errors': stats.h2_errors,
             'connections_tcp_fallback': stats.connections_tcp_fallback,
             'connections_cfproxy': stats.connections_cfproxy,
             'connections_fronting': stats.connections_fronting,
@@ -73,6 +77,7 @@ class ProxyRuntime:
             'cf_pool_hits': stats.cf_pool_hits,
             'cf_pool_misses': stats.cf_pool_misses,
             'last_error': self.last_error() or '-',
+            'last_error_key': self._last_error_key,
             'summary': stats.summary(),
         }
 
@@ -86,6 +91,7 @@ class ProxyRuntime:
             if self._thread is None or not self._thread.is_alive():
                 self._startup = threading.Event()
                 self._last_error = None
+                self._last_error_key = None
                 self._started_at = self._stopped_at = None
                 self._thread = threading.Thread(
                     target=self._thread_main, daemon=True, name='tg-ws-bridge-engine')
@@ -98,6 +104,7 @@ class ProxyRuntime:
                 if self._ready and not self._stopping:
                     return True
                 self._last_error = 'Timed out waiting for the bridge listener'
+                self._last_error_key = 'listener_timeout'
                 self._request_stop()
             return False
         with self._lock:
@@ -131,6 +138,7 @@ class ProxyRuntime:
         except Exception as exc:
             with self._lock:
                 self._last_error = repr(exc)
+                self._last_error_key = None
             log.exception('proxy engine stopped with an error: %s', exc)
         finally:
             tg_ws_proxy.reset_engine_state()

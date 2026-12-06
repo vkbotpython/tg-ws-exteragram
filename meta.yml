@@ -1,8 +1,8 @@
 id: tg_ws_bridge
-name: "tg_ws_bridge — мост MTProto через WebSocket"
+name: "tg_ws_bridge — MTProto WebSocket bridge"
 description: >-
-  Локальный мост MTProto через WebSocket для exteraGram. Порт tg-ws-proxy
-  от Flowseal (MIT) с журналом и статистикой в настройках плагина.
+  Local MTProto WebSocket bridge for exteraGram. Port of Flowseal's
+  tg-ws-proxy (MIT) with in-plugin logs and statistics.
 author: "@avencores"
 version: "1.1.0"
 icon: "exteraPlugins/1"

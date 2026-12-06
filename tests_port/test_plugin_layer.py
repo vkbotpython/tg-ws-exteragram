@@ -274,7 +274,7 @@ class SdkCompatibilityTest(unittest.TestCase):
         self.assertIsInstance(entries['listen_port'].default, str)
         entries['log_level'].on_change(0)
         plugin.on_settings_change.assert_called_once_with('log_level', 0)
-        next(row for row in rows if getattr(row, 'text', '') == 'Открыть tg://proxy').on_click(object())
+        next(row for row in rows if getattr(row, 'on_click', None) == plugin._action_open_link).on_click(object())
         self.assertTrue(plugin.controller.open_link.call_args.args[0].startswith('tg://proxy?'))
 
     def test_queue_uses_sdk_default_queue(self):
@@ -295,7 +295,7 @@ class SdkCompatibilityTest(unittest.TestCase):
             code = '''
 import importlib.machinery, importlib.util, inspect, sys, tempfile
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 tempfile.tempdir = sys.argv[2]
 for name in ('main', 'wsproxy', 'plugin', 'vendor'):
@@ -311,6 +311,18 @@ assert all(Path(dep.__file__).is_relative_to(sys.argv[2]) for dep in (httpx, h2)
 plugin = module.TgWsBridgePlugin()
 assert all(isinstance(row.default, int) for row in plugin.create_settings()
            if getattr(row, 'key', '') == 'log_level')
+sdk = module._implementation.sdk
+original_find_class = sdk.find_class
+language_info = SimpleNamespace(langCode='ru_RU', baseLangCode=None)
+controller = SimpleNamespace(getCurrentLocaleInfo=lambda: language_info)
+sdk.find_class = lambda name: SimpleNamespace(getInstance=lambda: controller)
+assert next(row for row in plugin.create_settings() if getattr(row, 'key', '') == 'enabled').text == 'Включено'
+language_info.langCode = 'en-US'
+assert next(row for row in plugin.create_settings() if getattr(row, 'key', '') == 'enabled').text == 'Enabled'
+assert 'Plugin manages' in plugin.controller.dump()
+language_info.langCode = 'ru'
+assert 'Плагин управляет' in plugin.controller.dump()
+sdk.find_class = original_find_class
 import socket
 with socket.socket() as available:
     available.bind(('127.0.0.1', 0))

@@ -15,8 +15,10 @@ import zipfile
 
 if __package__:
     from .build_plugin import META
+    from .localization import sync_catalogs
 else:
     from build_plugin import META
+    from localization import sync_catalogs
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -52,6 +54,7 @@ def iter_files(root=ROOT):
 
 
 def build(output=None):
+    sync_catalogs(check=True)
     output = output or os.path.join(ROOT, 'builds', f"tg_ws_bridge-{META['version']}.elyx")
     os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as zf:
@@ -63,6 +66,8 @@ def build(output=None):
 def verify():
     """Structural check used by CI; raises SystemExit on failure."""
     import yaml
+
+    sync_catalogs(check=True)
 
     errors = []
     refmap_path = os.path.join(ROOT, 'refmap.yml')

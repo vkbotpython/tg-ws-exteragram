@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import elyx_api as sdk
 from .config_bridge import build_deeplink
+from .i18n import get_translator
 
 log = logging.getLogger('tg-ws-bridge.proxy')
 
@@ -87,11 +88,13 @@ class ProxyController:
         self._last_error = None
         self._last_method = None
 
-    def dump(self) -> str:
+    def dump(self, *, language: str | None = None) -> str:
+        t = get_translator(language).t
+        method = t(self._last_method) if self._last_method else '-'
         return '\n'.join((
-            'Плагин управляет прокси клиента: %s' % ('да' if self._active is not None else 'нет'),
-            'Последний способ подключения: %s' % (self._last_method or '-'),
-            'Последняя ошибка: %s' % (self._last_error or '-'),
+            t('proxy_managed', managed=t('yes' if self._active is not None else 'no')),
+            t('proxy_method', method=method),
+            t('last_error', error=self._last_error or t('no_error')),
         ))
 
     def apply(self, config) -> bool:
@@ -108,7 +111,7 @@ class ProxyController:
             if self._active is None or current[::2] != self._active:
                 self._snapshot = current
             self._active = state[::2]
-            self._last_method = 'exteraGram ProxySettings' if api.settings is not None else 'Telegram proxy API'
+            self._last_method = 'proxy_method_exteragram' if api.settings is not None else 'proxy_method_telegram'
         except Exception as exc:
             self._last_error = type(exc).__name__
             return False

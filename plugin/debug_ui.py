@@ -6,10 +6,10 @@ The text is built on the calling thread so the UI thread only creates views.
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 from . import elyx_api as sdk
 from .config_bridge import log_level_index, setting
+from .i18n import get_translator
 
 log = logging.getLogger('tg-ws-bridge.ui')
 
@@ -35,13 +35,18 @@ def _text_view(text: str, monospace: bool = True):
     """Build a scrollable TextView; returns None off-device."""
     try:
         from android.widget import TextView, ScrollView
-        from android.view import ViewGroup
+        from android.view import View, ViewGroup
         from android.util import TypedValue
         from android.graphics import Color
 
         tv = TextView(_activity())
         tv.setText(text)
         tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11)
+        try:
+            tv.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG)
+            tv.setTextAlignment(View.TEXT_ALIGNMENT_TEXT_START)
+        except Exception:
+            pass
         if monospace:
             try:
                 from android.graphics import Typeface
@@ -90,9 +95,10 @@ def _builder(title: str, body: str):
 def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
     """Show the ring buffer with refresh / copy / clear / level controls."""
     def _render():
+        t = get_translator().t
         minimum = getattr(logging, level.upper(), logging.INFO)
-        body = bus.text(limit=limit, min_level=minimum) or '(журнал пуст)'
-        builder, _ = _builder('Журнал моста (%s, последние %d записей)' % (level, limit), body)
+        body = bus.text(limit=limit, min_level=minimum) or t('logs_empty')
+        builder, _ = _builder(t('logs_title', level=t('level_' + level.lower()), limit=limit), body)
 
         def _refresh(b, _w):
             try:
@@ -107,7 +113,7 @@ def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
                 b.dismiss()
             except Exception:
                 pass
-            notify('Журнал скопирован в буфер обмена', 'success')
+            notify(t('logs_copied'), 'success')
 
         def _clear(b, _w):
             bus.clear()
@@ -130,10 +136,10 @@ def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
             bus.set_level(next_level)
             sdk.run_on_ui_thread(lambda: show_logs(plugin, bus, limit, next_level))
 
-        builder.set_positive_button('Обновить', _refresh)
-        builder.set_negative_button('Закрыть', lambda b, _w: b.dismiss())
-        builder.set_neutral_button('Копировать', _copy) if hasattr(builder, 'set_neutral_button') else None
-        builder.set_items(['Очистить журнал', 'Переключить отладку / информацию'],
+        builder.set_positive_button(t('refresh'), _refresh)
+        builder.set_negative_button(t('close'), lambda b, _w: b.dismiss())
+        builder.set_neutral_button(t('copy'), _copy) if hasattr(builder, 'set_neutral_button') else None
+        builder.set_items([t('logs_clear'), t('logs_toggle_level')],
                           lambda b, i: (_clear(b, i) if i == 0 else _toggle(b, i)))
         builder.set_cancelable(True)
         builder.show()
@@ -141,50 +147,53 @@ def show_logs(plugin, bus, limit: int = 300, level: str = 'INFO') -> None:
     sdk.run_on_ui_thread(_render)
 
 
-def status_text(status: dict) -> str:
-    def hb(n):
-        for unit in ('Б', 'КиБ', 'МиБ', 'ГиБ'):
-            if abs(n) < 1024:
-                return '%.1f%s' % (n, unit)
-            n /= 1024
-        return '%.1fТиБ' % n
+def status_text(status: dict, *, language: str | None = None) -> str:
+    t = get_translator(language).t
 
-    pool_total = status['pool_hits'] + status['pool_misses']
-    cf_total = status['cf_pool_hits'] + status['cf_pool_misses']
+    def hb(n):
+        for unit in ('b', 'kib', 'mib', 'gib', 'tib'):
+            if abs(n) < 1024 or unit == 'tib':
+                return t('bytes_value', value=n, unit=t('unit_' + unit))
+            n /= 1024
+
+    def pool(hits, misses):
+        total = hits + misses
+        return t('pool_ratio', hits=hits, total=total) if total else t('no_data')
+
+    error = t(status['last_error_key']) if status.get('last_error_key') else status['last_error']
     return '\n'.join([
-        'Состояние:      %s' % ('ЗАПУЩЕН' if status['running'] else 'ОСТАНОВЛЕН'),
-        'Время работы:   %.1f с' % status['uptime'],
+        t('status_engine', state=t('status_running' if status['running'] else 'status_stopped')),
+        t('status_uptime', seconds=status['uptime']),
         '',
-        'Соединения:     всего=%d активных=%d' % (
-            status['connections_total'], status['connections_active']),
-        'Маршруты:       WS=%d HTTP/2=%d резервный TCP=%d Cloudflare=%d фронтинг=%d маскировка=%d' % (
-            status['connections_ws'], status['connections_h2'],
-            status['connections_tcp_fallback'], status['connections_cfproxy'],
-            status['connections_fronting'], status['connections_masked']),
-        'Ошибки рукопожатия: %d   Ошибки WS: %d' % (
-            status['connections_bad'], status['ws_errors']),
-        'Трафик:         отправлено=%s получено=%s' % (
-            hb(status['bytes_up']), hb(status['bytes_down'])),
-        'Попадания в пул WS: %s' % (
-            '%d/%d' % (status['pool_hits'], pool_total) if pool_total else 'нет данных'),
-        'Попадания в пул Cloudflare: %s' % (
-            '%d/%d' % (status['cf_pool_hits'], cf_total) if cf_total else 'нет данных'),
+        t('status_connections', total=status['connections_total'], active=status['connections_active']),
+        t('status_routes', ws=status['connections_ws'], h2=status['connections_h2'],
+          tcp=status['connections_tcp_fallback'], cf=status['connections_cfproxy'],
+          front=status['connections_fronting'], masked=status['connections_masked']),
+        t('status_errors', bad=status['connections_bad'], ws_errors=status['ws_errors']),
+        t('status_traffic', sent=hb(status['bytes_up']), received=hb(status['bytes_down'])),
+        t('status_ws_pool', hits=pool(status['pool_hits'], status['pool_misses'])),
+        t('status_cf_pool', hits=pool(status['cf_pool_hits'], status['cf_pool_misses'])),
+        t('status_h2', tcp=status['h2_tcp_connections'], requests=status['h2_requests'],
+          errors=status['h2_errors']),
         '',
-        'Последняя ошибка: %s' % status['last_error'],
-        '',
-        'Техническая сводка:',
-        status['summary'],
+        t('last_error', error=t('no_error') if error == '-' else error),
     ])
 
 
 def show_status(plugin, runtime, controller=None, *, is_active=lambda: True) -> None:
     def _render():
-        builder, display = _builder('Состояние и статистика моста', status_text(runtime.status()))
+        translator = get_translator()
+        t = translator.t
+
+        def body():
+            return status_text(runtime.status(), language=translator.language)
+
+        builder, display = _builder(t('status_title'), body())
 
         def tick():
             dialog = builder.get_dialog()
             if is_active() and dialog is not None and dialog.isShowing():
-                display.setText(status_text(runtime.status()))
+                display.setText(body())
                 sdk.run_on_ui_thread(tick, delay=5000)
 
         def _refresh(b, _w):
@@ -196,31 +205,31 @@ def show_status(plugin, runtime, controller=None, *, is_active=lambda: True) -> 
                 plugin, runtime, controller, is_active=is_active))
 
         def _copy(b, _w):
-            sdk.copy_to_clipboard(status_text(runtime.status()))
+            sdk.copy_to_clipboard(body())
             try:
                 b.dismiss()
             except Exception:
                 pass
-            notify('Состояние скопировано в буфер обмена', 'success')
+            notify(t('status_copied'), 'success')
 
         def _dump(b, _w):
-            text = controller.dump() if controller is not None else 'Контроллер прокси недоступен'
+            text = controller.dump(language=translator.language) if controller is not None else t('proxy_no_controller')
             try:
                 b.dismiss()
             except Exception:
                 pass
             def _show_dump():
-                dump_builder, _ = _builder('Конфигурация прокси', text)
-                dump_builder.set_negative_button('Закрыть',
+                dump_builder, _ = _builder(t('dump'), text)
+                dump_builder.set_negative_button(t('close'),
                                                  lambda bb, _w: bb.dismiss())
                 dump_builder.show()
             sdk.run_on_ui_thread(_show_dump)
 
-        builder.set_positive_button('Обновить', _refresh)
-        builder.set_negative_button('Закрыть', lambda b, _w: b.dismiss())
+        builder.set_positive_button(t('refresh'), _refresh)
+        builder.set_negative_button(t('close'), lambda b, _w: b.dismiss())
         if hasattr(builder, 'set_neutral_button'):
-            builder.set_neutral_button('Копировать', _copy)
-        builder.set_items(['Конфигурация прокси'], lambda b, i: _dump(b, i))
+            builder.set_neutral_button(t('copy'), _copy)
+        builder.set_items([t('dump')], lambda b, i: _dump(b, i))
         builder.set_cancelable(True)
         builder.show()
         if display is not None and hasattr(builder, 'get_dialog') and setting(plugin, 'status_autorefresh'):
