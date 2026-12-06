@@ -322,6 +322,11 @@ assert next(row for row in plugin.create_settings() if getattr(row, 'key', '') =
 assert 'Plugin manages' in plugin.controller.dump()
 language_info.langCode = 'ru'
 assert 'Плагин управляет' in plugin.controller.dump()
+from importlib import import_module
+i18n = import_module(module._PACKAGE_NAME + '.plugin.i18n')
+for language in i18n.available_languages():
+    language_info.langCode = language
+    assert next(row for row in plugin.create_settings() if getattr(row, 'key', '') == 'enabled').text == i18n.get_translator(language).t('enabled')
 sdk.find_class = original_find_class
 import socket
 with socket.socket() as available:

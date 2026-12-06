@@ -11,7 +11,7 @@ from plugin import debug_ui, elyx_api as sdk, i18n
 from plugin.logbus import LogBus
 from plugin.runtime import ProxyRuntime
 from plugin.telegram_proxy import ProxyController
-from scripts.localization import ROOT, load_catalogs, sync_catalogs
+from scripts.localization import ROOT, load_catalogs, placeholders, sync_catalogs
 
 
 @pytest.fixture
@@ -30,7 +30,8 @@ def catalogs_dir(tmp_path):
     (('RU_ru',), 'Включено'),
     (('en-GB',), 'Enabled'),
     (('custom-pack', 'ru'), 'Включено'),
-    (('de-DE',), 'Enabled'),
+    (('de-DE',), 'Aktiviert'),
+    (('ja-JP',), 'Enabled'),
     (('',), 'Enabled'),
     (('../../ru',), 'Enabled'),
 ])
@@ -52,7 +53,7 @@ def test_telegram_language_has_priority_over_android(use_method):
     with patch.object(sdk, 'find_class', side_effect=lambda name: telegram if name.endswith('LocaleController') else android):
         assert sdk.client_language_codes() == ('custom-pack', 'ru')
         assert i18n.t('enabled') == 'Включено'
-        info.langCode, info.baseLangCode = 'de', None
+        info.langCode, info.baseLangCode = 'ja', None
         assert i18n.t('enabled') == 'Enabled'
     android.getDefault.assert_not_called()
 
@@ -141,7 +142,7 @@ def test_statistics_and_proxy_dump_are_localized(language, state, unit, managed)
     assert i18n.get_translator(language).t('listener_timeout') in debug_ui.status_text(status, language=language)
 
 
-@pytest.mark.parametrize('language', ['ru', 'en'])
+@pytest.mark.parametrize('language', sorted(path.stem for path in (ROOT / 'locales').glob('*.json')))
 def test_dialogs_and_notifications_use_catalogs(language):
     plugin = TgWsBridgePlugin()
     runtime = ProxyRuntime('i18n-dialogs')
@@ -169,13 +170,32 @@ def test_dialogs_and_notifications_use_catalogs(language):
 
 def test_catalogs_are_complete_and_generated_files_are_current():
     catalogs = sync_catalogs(check=True)
-    assert catalogs['ru'].keys() == catalogs['en'].keys()
+    for language, catalog in catalogs.items():
+        assert catalog.keys() == catalogs['en'].keys(), language
     for path in [ROOT / 'main.py', *(ROOT / 'plugin').glob('*.py')]:
         for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 't' and node.args:
                 key = node.args[0]
                 if isinstance(key, ast.Constant) and isinstance(key.value, str):
                     assert key.value in catalogs['en'], (path, key.value)
+
+
+@pytest.mark.parametrize('language', sorted(path.stem for path in (ROOT / 'locales').glob('*.json')))
+def test_all_shipped_languages_render_without_fallback(language):
+    catalog = json.loads((ROOT / 'locales' / (language + '.json')).read_text(encoding='utf-8'))
+    translator = i18n.get_translator(language)
+    for key, template in catalog.items():
+        values = {field: 12.5 if spec == '.1f' else 17 for field, spec, _ in placeholders(template)}
+        assert translator.t(key, **values) == template.format(**values), (language, key)
+    with patch.object(sdk, 'client_language_codes', return_value=(language.upper() + '_XX',)):
+        assert i18n.get_translator().language == language
+        plugin = TgWsBridgePlugin()
+        rows = {row.key: row for row in plugin.create_settings() if hasattr(row, 'key')}
+        assert rows['enabled'].text == catalog['enabled']
+        status = ProxyRuntime('translation-' + language).status()
+        body = debug_ui.status_text(status)
+        assert catalog['status_stopped'] in body
+        assert catalog['status_connections'].format(total=status['connections_total'], active=status['connections_active']) in body
 
 
 @pytest.mark.parametrize('bad_catalog', [
