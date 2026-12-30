@@ -159,3 +159,5 @@ MIT-уведомление сохранено в [NOTICE.md](NOTICE.md). Бан�
 
 # 💰 Поддержать автора
 + **SBER**: `2202 2050 1464 4675`
++ **USDT (TRC20)**: `TCcDWRKnafRAjZqzgYYn3ii28RXj2ZpuEA`
++ **USDT (BEP20)**: `0xE1b106D67F986c5367BfC7F83AaC54E8b7259a9b`
